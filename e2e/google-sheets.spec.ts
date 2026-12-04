@@ -1,0 +1,288 @@
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { expect, test, type FrameLocator, type Page } from "@playwright/test";
+import type { GoogleSpreadsheetResponse } from "../shared/convert.ts";
+import { fakeGcloud } from "../tests/fake-sheets.ts";
+
+const miradorDir = process.env.MIRADOR_DIR ?? join(import.meta.dirname, "..", "..", "visualized-claude-sessions");
+const pluginDir = process.env.GOOGLE_SHEETS_PLUGIN_DIR ?? join(import.meta.dirname, "..");
+const profileName = "sheets";
+const URL = "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit";
+
+function makeFixture(): GoogleSpreadsheetResponse {
+  return {
+    spreadsheetId: "1testSpreadsheetIdForMiradorSheets",
+    properties: { title: "Q4 Budget", locale: "hu_HU" },
+    sheets: [
+      {
+        properties: { sheetId: 42, title: "Budget", gridProperties: { rowCount: 100, columnCount: 26 } },
+        data: [
+          {
+            startRow: 0,
+            startColumn: 0,
+            rowData: [
+              {
+                values: [
+                  {
+                    userEnteredValue: { stringValue: "Item" },
+                    formattedValue: "Item",
+                    userEnteredFormat: { textFormat: { bold: true } },
+                  },
+                  {
+                    userEnteredValue: { stringValue: "Amount" },
+                    formattedValue: "Amount",
+                    userEnteredFormat: { textFormat: { bold: true } },
+                  },
+                ],
+              },
+              {
+                values: [
+                  { userEnteredValue: { stringValue: "Apples" }, formattedValue: "Apples" },
+                  {
+                    userEnteredValue: { numberValue: 10.5 },
+                    formattedValue: "$10.50",
+                    userEnteredFormat: { numberFormat: { type: "CURRENCY", pattern: "$#,##0.00" } },
+                  },
+                ],
+              },
+              {
+                values: [
+                  { userEnteredValue: { stringValue: "Oranges" }, formattedValue: "Oranges" },
+                  {
+                    userEnteredValue: { numberValue: 20.25 },
+                    formattedValue: "$20.25",
+                    userEnteredFormat: { numberFormat: { type: "CURRENCY", pattern: "$#,##0.00" } },
+                  },
+                ],
+              },
+              {
+                values: [
+                  { userEnteredValue: { stringValue: "Total" }, formattedValue: "Total" },
+                  {
+                    userEnteredValue: { formulaValue: "=SUM(B2:B3)" },
+                    effectiveValue: { numberValue: 30.75 },
+                    formattedValue: "$30.75",
+                    note: "Auto-summed",
+                    userEnteredFormat: { numberFormat: { type: "CURRENCY", pattern: "$#,##0.00" } },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+type Helpers = typeof import("../../visualized-claude-sessions/e2e/helpers.ts");
+type TestHostModule = typeof import("../../visualized-claude-sessions/e2e/test-host.ts");
+let mirador: Helpers;
+let host: InstanceType<TestHostModule["TestHost"]>;
+let gcloud: ReturnType<typeof fakeGcloud>;
+
+const google = {
+  batches: [] as { requests: unknown[] }[],
+  server: null as Server | null,
+  spreadsheet: makeFixture(),
+};
+
+function startGoogle(): Promise<string> {
+  google.server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      response.setHeader("Content-Type", "application/json");
+      if (request.headers.authorization !== "Bearer token-for-ana@example.com") {
+        response.statusCode = 403;
+        response.end(JSON.stringify({ error: { message: "The caller does not have permission" } }));
+      } else if (request.method === "POST" && request.url?.includes(":batchUpdate")) {
+        google.batches.push(JSON.parse(body));
+        response.end(JSON.stringify({ spreadsheetId: google.spreadsheet.spreadsheetId, replies: [] }));
+      } else {
+        response.end(JSON.stringify(google.spreadsheet));
+      }
+    });
+  });
+  return new Promise((resolve) =>
+    google.server!.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(google.server!.address() as AddressInfo).port}`)),
+  );
+}
+
+const view = (page: Page): FrameLocator => page.frameLocator(".canvas-panel:visible .canvas-frame.app iframe");
+const tool = (conversation: string, name: string, args: Record<string, unknown>) => mirador.callCanvasTool(host, conversation, name, args);
+
+test.beforeAll(async () => {
+  const { TestHost, writeBunProgram } = (await import(join(miradorDir, "e2e", "test-host.ts"))) as TestHostModule;
+  mirador = (await import(join(miradorDir, "e2e", "helpers.ts"))) as Helpers;
+  const apiUrl = await startGoogle();
+  gcloud = fakeGcloud(["ana@example.com"]);
+  host = new TestHost({
+    fakePrograms: true,
+    environment: { GOOGLE_SHEETS_API_URL: apiUrl, GOOGLE_SHEETS_GCLOUD: gcloud.program },
+  });
+  writeBunProgram(host.fakeProgramsDir, "opencode", join(miradorDir, "e2e", "fake-acp-agent.ts"), {
+    FAKE_ACP_PROMPTS: join(host.root, "prompts"),
+  });
+  writeFileSync(join(host.root, "prompts"), "");
+  mkdirSync(join(host.dataDir, "plugins"), { recursive: true });
+  symlinkSync(pluginDir, join(host.dataDir, "plugins", "google-sheets"));
+  await host.start();
+});
+
+test.afterAll(async () => {
+  await host?.stop();
+  await host?.cleanUp();
+  google.server?.close();
+});
+
+test.afterEach(() => {
+  google.spreadsheet = makeFixture();
+  google.batches.length = 0;
+});
+
+let workspaceAdded = false;
+
+async function startWithTheAgent(page: Page) {
+  await mirador.signIn(page, host);
+  if (!workspaceAdded) {
+    await mirador.addWorkspace(page, host.projectDir);
+    const profiles = await mirador.createProfile(page, profileName, "", "", "opencode");
+    await profiles.getByRole("button", { name: "Close" }).click();
+    workspaceAdded = true;
+  }
+  await page.getByLabel("Agent", { exact: true }).selectOption({ label: `${profileName} · opencode` });
+  const previousUrl = page.url();
+  await page.getByRole("button", { name: "+ New conversation" }).click();
+  await expect(page).not.toHaveURL(previousUrl);
+  const conversation = page.url().match(/#\/c\/(.+)$/)![1]!;
+  await mirador.sendMessage(page, "Start");
+  await expect(page.locator(".chat-header:visible .badge")).toHaveText("idle", { timeout: 60_000 });
+  return conversation;
+}
+
+test("agent pulls sheet, proposes edits/rows/notes/formats, user types directly, approves and sends", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+
+  await tool(conv, "app_open", { app: "google-sheets", file: "budget.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  const stateText = await tool(conv, "app_state", {});
+  expect(stateText).toContain("# Q4 Budget");
+  expect(stateText).toContain('B4: "$30.75" [formula: =SUM(B2:B3)]');
+  expect(stateText).toContain('note:"Auto-summed"');
+
+  const frame = view(page);
+  await expect(frame.locator("h2")).toHaveText("Q4 Budget");
+  await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
+  await expect(frame.locator('[data-cell="B4"]')).toHaveText("$30.75");
+
+  // Agent proposes insertRows + range set + formula update + note + format.
+  await tool(conv, "apply", { op: { op: "insertRows", atRow: 3, count: 1 } });
+  await tool(conv, "apply", { op: { op: "set", range: "A3:B3", values: [["Bananas", 15.75]] } });
+  await tool(conv, "apply", { op: { op: "set", cell: "B5", value: "=SUM(B2:B4)" } });
+  await tool(conv, "apply", { op: { op: "note", cell: "B5", note: "Includes bananas" } });
+  await tool(conv, "apply", { op: { op: "format", range: "A3:B3", bold: true, fill: "#e6f4ea" } });
+
+  // Grid shows inserted row and struck-through diff on B5.
+  await expect(frame.locator('[data-row="3"]')).toHaveClass(/row-inserted/);
+  await expect(frame.locator('[data-cell="B5"] del.diff-old')).toHaveText("=SUM(B2:B3)");
+  await expect(frame.locator('[data-cell="B5"] ins.diff-new')).toHaveText("=SUM(B2:B4)");
+  await expect(frame.locator(".change-card")).toHaveCount(5);
+
+  // Agent cannot approve or push.
+  const badApprove = await tool(conv, "apply", { op: { op: "approve", id: "c1" } });
+  expect(badApprove).toContain("Only the user");
+  const badPush = await tool(conv, "app_run", { task: "push" });
+  expect(badPush).toContain("Only the user");
+
+  // User double-clicks A2 and types directly in the grid.
+  await frame.locator('[data-cell="A2"]').dblclick();
+  const editor = frame.locator('[data-cell="A2"] input.cell-editor');
+  await expect(editor).toBeVisible();
+  await editor.fill("Honeycrisp");
+  await editor.press("Enter");
+
+  await expect(frame.locator(".change-card")).toHaveCount(6);
+  await expect(frame.locator('[data-cell="A2"] ins.diff-new')).toHaveText("Honeycrisp");
+
+  // User approves all and sends.
+  await frame.getByRole("button", { name: "Approve all" }).click();
+  await frame.getByRole("button", { name: /Send to Google Sheets \(6\)/ }).click();
+
+  await expect(frame.locator(".task.done")).toContainText("Sent 6 changes");
+  await expect(frame.locator(".change-card")).toHaveCount(0);
+
+  expect(google.batches).toHaveLength(1);
+  const requests = google.batches[0]!.requests as Array<Record<string, unknown>>;
+  // insertDimension must come first, before updateCells.
+  expect(requests[0]).toHaveProperty("insertDimension");
+  const updateReqs = requests.slice(1);
+  expect(updateReqs.every((r) => "updateCells" in r)).toBe(true);
+  // Typed numberValue for 15.75 (never locale-sensitive string!) and formulaValue for =SUM(B2:B4).
+  const serialized = JSON.stringify(updateReqs);
+  expect(serialized).toContain('"numberValue":15.75');
+  expect(serialized).toContain('"formulaValue":"=SUM(B2:B4)"');
+  expect(serialized).toContain('"stringValue":"Honeycrisp"');
+  expect(serialized).toContain('"note":"Includes bananas"');
+});
+
+test("conflicting cell edit stays pending with a note while non-conflicting change sends", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+
+  await tool(conv, "app_open", { app: "google-sheets", file: "conflict.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 99 } });
+  await tool(conv, "apply", { op: { op: "set", cell: "B3", value: 55 } });
+
+  // Collaborator edits B2 on Google Sheets before user sends.
+  google.spreadsheet.sheets![0]!.data![0]!.rowData![1]!.values![1]!.userEnteredValue = { numberValue: 12 };
+  google.spreadsheet.sheets![0]!.data![0]!.rowData![1]!.values![1]!.formattedValue = "$12.00";
+
+  const frame = view(page);
+  await frame.getByRole("button", { name: "Approve all" }).click();
+  await frame.getByRole("button", { name: /Send to Google Sheets \(2\)/ }).click();
+
+  await expect(frame.locator(".task.done")).toContainText("Sent 1 change; 1 conflicted");
+  await expect(frame.locator(".change-card")).toHaveCount(1);
+  await expect(frame.locator(".change-card .card-problem")).toContainText("B2 changed in Google Sheets");
+  expect(google.batches).toHaveLength(1);
+  expect(google.batches[0]!.requests).toHaveLength(1);
+});
+
+test("expired sign-in shows Sign in button in view, and deleteRows + drop restores row", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+
+  // Mark ana's sign-in as expired and stage a fresh login.
+  writeFileSync(join(gcloud.folder, "expired"), "ana@example.com\n");
+  writeFileSync(join(gcloud.folder, "next-sign-in"), "ana@example.com\n");
+
+  await tool(conv, "app_open", { app: "google-sheets", file: "reauth.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  const pullFailed = await tool(conv, "app_run", { task: "pull" });
+  expect(pullFailed).toContain("Sign in a Google account");
+
+  const frame = view(page);
+  await expect(frame.locator(".problem")).toContainText("Sign in a Google account");
+  // Clear expired before clicking Sign in so token refresh works after re-login.
+  writeFileSync(join(gcloud.folder, "expired"), "");
+  await frame.locator(".problem").getByRole("button", { name: "Sign in a Google account" }).click();
+  await expect(frame.locator(".task.done")).toContainText("Signed in");
+
+  await frame.getByRole("button", { name: "Read the sheet" }).click();
+  await expect(frame.locator("h2")).toHaveText("Q4 Budget");
+
+  // Delete row 3 (Oranges) and verify red struck-through display row, then drop it.
+  await tool(conv, "apply", { op: { op: "deleteRows", startRow: 3, count: 1 } });
+  await expect(frame.locator("tr.row-deleted")).toHaveCount(1);
+  await expect(frame.locator("tr.row-deleted del").first()).toHaveText("Oranges");
+
+  await frame.locator(".change-card").getByRole("button", { name: "Drop" }).click();
+  await expect(frame.locator("tr.row-deleted")).toHaveCount(0);
+  await expect(frame.locator('[data-cell="A3"]')).toHaveText("Oranges");
+});

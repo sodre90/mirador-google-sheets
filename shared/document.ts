@@ -1,0 +1,223 @@
+import type { GridRect } from "./a1.ts";
+
+export const DEFAULT_RANGE = "A1:Z100";
+
+export interface SheetWindow {
+  /** Tab title; null means the spreadsheet's first tab. */
+  tab: string | null;
+  /** A1 range within the tab, e.g. "A1:Z100". */
+  range: string;
+}
+
+export interface TabMeta {
+  sheetId: number;
+  title: string;
+  rowCount: number;
+  columnCount: number;
+}
+
+export type CellValue =
+  | { kind: "empty" }
+  | { kind: "string"; value: string }
+  | { kind: "number"; value: number }
+  | { kind: "bool"; value: boolean }
+  | { kind: "formula"; formula: string };
+
+export interface NumberFormat {
+  type: string;
+  pattern?: string;
+}
+
+export interface CellFormat {
+  bold?: boolean;
+  italic?: boolean;
+  numberFormat?: NumberFormat | null;
+  /** Hex colour like "#e8f0fe", or null for default/cleared fill. */
+  fill?: string | null;
+}
+
+export interface CellSnapshot {
+  input: CellValue;
+  /** Evaluated/formatted text shown in the cell. */
+  formatted: string;
+  note?: string;
+  format?: CellFormat;
+}
+
+export interface Snapshot {
+  title: string;
+  locale: string | null;
+  account: string;
+  pulledAt: number;
+  tabs: TabMeta[];
+  sheetId: number;
+  tab: string;
+  range: GridRect;
+  /** Sparse map of canonical A1 addresses (e.g. "B4") in `tab` within `range`. */
+  cells: Record<string, CellSnapshot>;
+}
+
+export type ChangeAuthor = "agent" | "you";
+
+interface ChangeBase {
+  id: string;
+  author: ChangeAuthor;
+  approved: boolean;
+  tab: string;
+  problem?: string;
+}
+
+export interface SetChange extends ChangeBase {
+  kind: "set";
+  range: string;
+  values: CellValue[][];
+  before: Record<string, CellValue>;
+}
+
+export interface ClearChange extends ChangeBase {
+  kind: "clear";
+  range: string;
+  before: Record<string, CellValue>;
+}
+
+export interface NoteChange extends ChangeBase {
+  kind: "note";
+  cell: string;
+  note: string | null;
+  before: string | null;
+}
+
+export interface FormatChange extends ChangeBase {
+  kind: "format";
+  range: string;
+  format: CellFormat;
+  before: Record<string, CellFormat>;
+}
+
+export interface InsertRowsChange extends ChangeBase {
+  kind: "insertRows";
+  /** 1-based row index where new rows are inserted before. */
+  atRow: number;
+  count: number;
+  /** 1-based anchor row snapshotted in the base sheet for conflict checks, or null if empty. */
+  anchorRow: number | null;
+  anchorBefore: Record<string, CellValue>;
+}
+
+export interface DeleteRowsChange extends ChangeBase {
+  kind: "deleteRows";
+  /** 1-based inclusive start row to delete. */
+  startRow: number;
+  count: number;
+  /** Non-empty cells in the deleted rows (keyed by A1 address) for conflict checks and visual display. */
+  before: Record<string, CellValue>;
+}
+
+export type Change = SetChange | ClearChange | NoteChange | FormatChange | InsertRowsChange | DeleteRowsChange;
+
+export interface GoogleSheet {
+  version: 1;
+  url: string | null;
+  spreadsheetId: string | null;
+  window: SheetWindow;
+  snapshot: Snapshot | null;
+  changes: Change[];
+  nextId: number;
+}
+
+export function newDocument(): GoogleSheet {
+  return {
+    version: 1,
+    url: null,
+    spreadsheetId: null,
+    window: { tab: null, range: DEFAULT_RANGE },
+    snapshot: null,
+    changes: [],
+    nextId: 1,
+  };
+}
+
+export function spreadsheetIdFromUrl(url: string): string | null {
+  const trimmed = url.trim();
+  const match = /\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/.exec(trimmed);
+  if (match) return match[1]!;
+  if (/^[a-zA-Z0-9_-]{20,}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+export const EMPTY_VALUE: CellValue = { kind: "empty" };
+
+export function cellValuesEqual(a: CellValue, b: CellValue): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "empty":
+      return true;
+    case "string":
+      return a.value === (b as { kind: "string"; value: string }).value;
+    case "number":
+      return Object.is(a.value, (b as { kind: "number"; value: number }).value) || a.value === (b as { kind: "number"; value: number }).value;
+    case "bool":
+      return a.value === (b as { kind: "bool"; value: boolean }).value;
+    case "formula":
+      return a.formula === (b as { kind: "formula"; formula: string }).formula;
+  }
+}
+
+export function numberFormatsEqual(a: NumberFormat | null | undefined, b: NumberFormat | null | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.type === b.type && (a.pattern ?? "") === (b.pattern ?? "");
+}
+
+export function formatCellValue(v: CellValue): string {
+  switch (v.kind) {
+    case "empty":
+      return "";
+    case "string":
+      return v.value;
+    case "number":
+      return String(v.value);
+    case "bool":
+      return v.value ? "TRUE" : "FALSE";
+    case "formula":
+      return v.formula;
+  }
+}
+
+export function rawToCellValue(raw: unknown): CellValue {
+  if (raw === null || raw === undefined || raw === "") return EMPTY_VALUE;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) throw new Error(`Cell number must be finite, got ${raw}.`);
+    return { kind: "number", value: raw };
+  }
+  if (typeof raw === "boolean") return { kind: "bool", value: raw };
+  if (typeof raw === "string") {
+    if (raw.startsWith("=")) return { kind: "formula", formula: raw };
+    return { kind: "string", value: raw };
+  }
+  throw new Error(`Cell value must be a string, number, boolean, or null (got ${typeof raw}).`);
+}
+
+/** Parses text a user typed into a cell in the UI, matching spreadsheet conventions. */
+export function parseUserInput(raw: string): CellValue {
+  if (raw === "") return EMPTY_VALUE;
+  if (raw.startsWith("=")) return { kind: "formula", formula: raw };
+  if (raw.startsWith("'")) return { kind: "string", value: raw.slice(1) };
+  if (/^(true|false)$/i.test(raw.trim())) return { kind: "bool", value: raw.trim().toLowerCase() === "true" };
+  if (/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    if (Number.isFinite(n)) return { kind: "number", value: n };
+  }
+  return { kind: "string", value: raw };
+}
+
+export function normalizeHexColor(color: string): string {
+  const trimmed = color.trim().toLowerCase();
+  const short = /^#([0-9a-f]{3})$/.exec(trimmed);
+  if (short) {
+    const [r, g, b] = short[1]!.split("");
+    return `#${r}${r}${g}${g}${b}${b}`;
+  }
+  if (/^#[0-9a-f]{6}$/.test(trimmed)) return trimmed;
+  throw new Error(`Fill colour must be a hex colour like "#e8f0fe" (got "${color}").`);
+}

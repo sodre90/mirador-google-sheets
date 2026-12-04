@@ -1,0 +1,295 @@
+import { useEffect, useMemo, useState } from "react";
+import type { AppDocumentState } from "../mirador/api.ts";
+import { formatCell, parseA1Range } from "../shared/a1.ts";
+import { parseUserInput, type Change, type GoogleSheet } from "../shared/document.ts";
+import { changeTouchedAddresses, projectGrid } from "../shared/grid.ts";
+import { SIGN_IN } from "../shared/sign-in.ts";
+import { Grid } from "./Grid.tsx";
+import { Sidebar } from "./Sidebar.tsx";
+
+export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
+  const { document: doc, problem, task } = state;
+  const busy = task?.state === "running";
+
+  const [urlInput, setUrlInput] = useState(doc.url ?? "");
+  const [rangeInput, setRangeInput] = useState(doc.window.range);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [selectedCell, setSelectedCell] = useState("A1");
+  const [activeChangeId, setActiveChangeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setUrlInput(doc.url ?? "");
+  }, [doc.url]);
+
+  useEffect(() => {
+    setRangeInput(doc.window.range);
+  }, [doc.window.range]);
+
+  const grid = useMemo(() => (doc.snapshot ? projectGrid(doc.snapshot, doc.changes) : null), [doc.snapshot, doc.changes]);
+
+  const highlightedCells = useMemo(() => {
+    if (!activeChangeId) return new Set<string>();
+    const found = doc.changes.find((c) => c.id === activeChangeId);
+    if (!found) return new Set<string>();
+    return new Set(changeTouchedAddresses(found, doc));
+  }, [activeChangeId, doc]);
+
+  // Keyboard shortcuts for reviewing pending changes when not typing in an input.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || doc.changes.length === 0) return;
+
+      const idx = doc.changes.findIndex((c) => c.id === activeChangeId);
+      if (e.key === "j" || e.key === "J") {
+        e.preventDefault();
+        const next = doc.changes[(idx + 1) % doc.changes.length]!;
+        setActiveChangeId(next.id);
+        const cells = changeTouchedAddresses(next, doc);
+        if (cells[0]) setSelectedCell(cells[0]);
+      } else if (e.key === "k" || e.key === "K") {
+        e.preventDefault();
+        const prev = doc.changes[(idx <= 0 ? doc.changes.length : idx) - 1]!;
+        setActiveChangeId(prev.id);
+        const cells = changeTouchedAddresses(prev, doc);
+        if (cells[0]) setSelectedCell(cells[0]);
+      } else if ((e.key === "a" || e.key === "A") && idx !== -1 && !busy) {
+        e.preventDefault();
+        const cur = doc.changes[idx]!;
+        window.mirador.apply({ op: "approve", id: cur.id, approved: !cur.approved });
+      } else if ((e.key === "d" || e.key === "D") && idx !== -1 && !busy) {
+        e.preventDefault();
+        window.mirador.apply({ op: "drop", id: doc.changes[idx]!.id });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [doc, activeChangeId, busy]);
+
+  const applyLinkAndPull = () => {
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
+    window.mirador.apply({ op: "link", url: trimmed, range: rangeInput.trim() || undefined });
+    window.mirador.run("pull");
+  };
+
+  const applyWindowAndPull = (tab: string | null, range: string) => {
+    window.mirador.apply({ op: "window", tab, range });
+    window.mirador.run("pull");
+  };
+
+  const taskNeedsSignIn =
+    task?.state === "failed" &&
+    Boolean(task.problem && /sign in|reauthentication|gcloud|account/i.test(task.problem));
+
+  return (
+    <div className="app">
+      <header>
+        <div className="header-left">
+          <h2>{doc.snapshot ? doc.snapshot.title : "Google Sheets"}</h2>
+          {doc.snapshot && (
+            <span className="quiet account-pill">
+              {doc.snapshot.account}
+              {doc.snapshot.locale ? ` · ${doc.snapshot.locale}` : ""}
+            </span>
+          )}
+        </div>
+
+        <div className="header-right row">
+          {doc.snapshot && (
+            <>
+              <select
+                aria-label="Tab"
+                value={doc.snapshot.tab}
+                disabled={busy}
+                onChange={(e) => applyWindowAndPull(e.target.value, rangeInput)}
+              >
+                {doc.snapshot.tabs.map((t) => (
+                  <option key={t.sheetId} value={t.title}>
+                    {t.title}
+                  </option>
+                ))}
+              </select>
+              <input
+                aria-label="Window range"
+                className="range-input"
+                value={rangeInput}
+                disabled={busy}
+                onChange={(e) => setRangeInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    applyWindowAndPull(doc.snapshot?.tab ?? null, rangeInput);
+                  }
+                }}
+              />
+              <button type="button" disabled={busy} onClick={() => applyWindowAndPull(doc.snapshot?.tab ?? null, rangeInput)}>
+                Read again
+              </button>
+              <div className="menu-wrap">
+                <button
+                  type="button"
+                  aria-label="More actions"
+                  aria-expanded={menuOpen}
+                  onClick={() => setMenuOpen((v) => !v)}
+                >
+                  ⋮
+                </button>
+                {menuOpen && (
+                  <div className="menu" onMouseLeave={() => setMenuOpen(false)}>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        window.mirador.run("sign-in");
+                      }}
+                    >
+                      {SIGN_IN}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        window.mirador.run("pull");
+                      }}
+                    >
+                      Read again
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </header>
+
+      {problem && <p className="problem">{problem}</p>}
+
+      {task && task.state === "running" && (
+        <div className="task running row">
+          <span>{task.text ?? task.title}…</span>
+          <button type="button" onClick={() => window.mirador.stopTask()}>
+            Stop
+          </button>
+        </div>
+      )}
+
+      {task && task.state === "failed" && task.problem && (
+        <div className="problem row">
+          <span>{task.problem}</span>
+          {taskNeedsSignIn && (
+            <button type="button" className="primary" onClick={() => window.mirador.run("sign-in")}>
+              {SIGN_IN}
+            </button>
+          )}
+        </div>
+      )}
+
+      {task && task.state === "done" && task.summary && <p className="task done">{task.summary}</p>}
+
+      {!doc.snapshot || !grid ? (
+        <main className="empty-state">
+          <div className="empty-card">
+            <h3>Open a Google Sheet</h3>
+            <p className="quiet">
+              Paste a Google Sheets link below, or ask your agent to link and pull a sheet. Sign-in is shared with the Google Docs plugin.
+            </p>
+            <div className="field-row">
+              <input
+                aria-label="Google Sheet URL"
+                className="url-input"
+                placeholder="https://docs.google.com/spreadsheets/d/…/edit"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") applyLinkAndPull();
+                }}
+              />
+              <input
+                aria-label="Range"
+                className="range-input"
+                placeholder="A1:Z100"
+                value={rangeInput}
+                onChange={(e) => setRangeInput(e.target.value)}
+              />
+            </div>
+            <div className="row">
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || (!urlInput.trim() && !doc.spreadsheetId)}
+                onClick={() => {
+                  if (urlInput.trim() && urlInput.trim() !== doc.url) applyLinkAndPull();
+                  else window.mirador.run("pull");
+                }}
+              >
+                Read the sheet
+              </button>
+              <button type="button" disabled={busy} onClick={() => window.mirador.run("sign-in")}>
+                {SIGN_IN}
+              </button>
+            </div>
+          </div>
+        </main>
+      ) : (
+        <main className="workspace">
+          <Grid
+            snapshot={doc.snapshot}
+            grid={grid}
+            changes={doc.changes}
+            selectedCell={selectedCell}
+            activeChangeId={activeChangeId}
+            highlightedCells={highlightedCells}
+            onSelectCell={(addr, changeId) => {
+              setSelectedCell(addr);
+              if (changeId !== undefined) setActiveChangeId(changeId);
+            }}
+            onCommitCell={(addr, raw) => {
+              const parsed = parseUserInput(raw);
+              const val =
+                parsed.kind === "empty"
+                  ? null
+                  : parsed.kind === "formula"
+                    ? parsed.formula
+                    : parsed.value;
+              window.mirador.apply({ op: "set", cell: addr, value: val });
+            }}
+            onFormatCell={(addr, patch) => {
+              window.mirador.apply({ op: "format", range: addr, ...patch });
+            }}
+            onNoteCell={(addr, note) => {
+              window.mirador.apply({ op: "note", cell: addr, note });
+            }}
+            onInsertRow={(atRow) => {
+              window.mirador.apply({ op: "insertRows", atRow, count: 1 });
+            }}
+            onDeleteRow={(startRow) => {
+              window.mirador.apply({ op: "deleteRows", startRow, count: 1 });
+            }}
+          />
+          <Sidebar
+            changes={doc.changes}
+            activeChangeId={activeChangeId}
+            busy={busy}
+            onSelectChange={(c: Change) => {
+              setActiveChangeId(c.id);
+              const cells = changeTouchedAddresses(c, doc);
+              if (cells[0]) setSelectedCell(cells[0]);
+              else if (c.kind === "set" || c.kind === "clear" || c.kind === "format") {
+                const r = parseA1Range(c.range);
+                setSelectedCell(formatCell(r.startRow, r.startCol));
+              }
+            }}
+            onApprove={(id, approved) => window.mirador.apply({ op: "approve", id, approved })}
+            onApproveAll={() => window.mirador.apply({ op: "approveAll", approved: true })}
+            onDrop={(id) => window.mirador.apply({ op: "drop", id })}
+            onSend={() => window.mirador.run("push")}
+          />
+        </main>
+      )}
+    </div>
+  );
+}

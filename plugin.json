@@ -1,0 +1,14 @@
+{
+  "name": "google-sheets",
+  "title": "Google Sheets",
+  "icon": "icon.svg",
+  "tagline": "Edit Google Sheets with your agent, approve each change, and send when ready",
+  "description": "Opens a Google Sheet in a canvas tab. Your agent reads the cells, proposes values, formulas, notes, row inserts or deletes, and formatting; you edit cells directly, approve each change, and send them to Google Sheets with conflict checks.",
+  "version": "0.1.0",
+  "api": 28,
+  "app": {
+    "host": "mirador/host.ts",
+    "view": "dist/view.js"
+  },
+  "build": "bun install && bun run build"
+}
