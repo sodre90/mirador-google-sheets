@@ -299,4 +299,47 @@ describe("Google Sheets document & operations", () => {
     expect(blocked.restoredRowOps).toBe(0);
     expect(blocked.skipped[0]).toContain("inserted row 3 gained new content");
   });
+
+  test("parses cell-pinned comments, re-anchors pending comments, and plans insertComment + addCommentReply", () => {
+    const resp = sampleGoogleResponse();
+    resp.sheets![0]!.commentAnchors = [
+      {
+        anchorId: "anc-b2",
+        range: { sheetId: 42, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 1, endColumnIndex: 2 },
+      },
+    ];
+    resp.comments = [
+      {
+        commentId: "doco.c1",
+        anchorId: "anc-b2",
+        status: "OPEN",
+        headPost: { postId: "doco.c1", content: "Double-check Apples price", author: { displayName: "Ben" } },
+        replies: [{ postId: "doco.r1", content: "Checking", author: { displayName: "Ana" } }],
+      },
+    ];
+
+    let doc = pulledDoc(resp);
+    expect(doc.snapshot?.comments).toHaveLength(1);
+    expect(doc.snapshot?.comments?.[0]?.cell).toBe("B2");
+    expect(describeDocument(doc)).toContain("Double-check Apples price");
+
+    // Propose new comment on B4, then insert row at 3 -> comment re-anchors to B5!
+    doc = applyOperation(doc, { op: "comment", cell: "B4", content: "Verify sum", assignee: "ben@example.com" }, agent).document;
+    doc = applyOperation(doc, { op: "insertRows", atRow: 3, count: 1 }, agent).document;
+    expect((doc.changes[0] as { cell: string }).cell).toBe("B5");
+
+    // Reply and resolve existing comment thread.
+    doc = applyOperation(doc, { op: "reply", commentId: "doco.c1", content: "Confirmed!" }, agent).document;
+    doc = applyOperation(doc, { op: "resolveComment", commentId: "doco.c1", resolved: true }, agent).document;
+    doc = applyOperation(doc, { op: "approveAll" }, you).document;
+
+    const plan = planPush(doc, doc.snapshot!);
+    expect(Object.keys(plan.problems)).toHaveLength(0);
+    expect(plan.sent).toEqual(["c2", "c1", "c3", "c4"]);
+
+    const json = JSON.stringify(plan.requests);
+    expect(json).toContain('"insertComment":{"content":"Verify sum","coordinate":{"sheetId":42,"rowIndex":4,"columnIndex":1},"assigneeEmailAddress":"ben@example.com"}');
+    expect(json).toContain('"addCommentReply":{"commentId":"doco.c1","post":{"content":"Confirmed!"}}');
+    expect(json).toContain('"addCommentReply":{"commentId":"doco.c1","post":{"commentAction":"RESOLVE"}}');
+  });
 });

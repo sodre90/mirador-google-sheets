@@ -15,6 +15,7 @@ interface GridProps {
   snapshot: Snapshot;
   grid: ProjectedGrid;
   changes: Change[];
+  isLocalFile: boolean;
   selectedCell: string;
   activeChangeId: string | null;
   highlightedCells: Set<string>;
@@ -22,6 +23,7 @@ interface GridProps {
   onCommitCell(addr: string, raw: string): void;
   onFormatCell(addr: string, patch: Record<string, unknown>): void;
   onNoteCell(addr: string, note: string | null): void;
+  onCommentCell(addr: string, content: string): void;
   onInsertRow(atRow: number): void;
   onDeleteRow(startRow: number): void;
 }
@@ -53,6 +55,7 @@ export function Grid({
   snapshot,
   grid,
   changes,
+  isLocalFile,
   selectedCell,
   activeChangeId,
   highlightedCells,
@@ -60,6 +63,7 @@ export function Grid({
   onCommitCell,
   onFormatCell,
   onNoteCell,
+  onCommentCell,
   onInsertRow,
   onDeleteRow,
 }: GridProps) {
@@ -68,6 +72,8 @@ export function Grid({
   const [formulaDraft, setFormulaDraft] = useState("");
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState("");
+  const [commentOpen, setCommentOpen] = useState(false);
+  const [commentDraft, setCommentDraft] = useState("");
   const cellInputRef = useRef<HTMLInputElement | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -79,7 +85,9 @@ export function Grid({
   useEffect(() => {
     setFormulaDraft(selectedRaw);
     setNoteOpen(false);
+    setCommentOpen(false);
     setNoteDraft(selectedOverlay.note ?? "");
+    setCommentDraft("");
   }, [selectedCell, selectedRaw, selectedOverlay.note]);
 
   useEffect(() => {
@@ -264,11 +272,26 @@ export function Grid({
             title="Edit cell note"
             onClick={() => {
               setNoteDraft(selectedOverlay.note ?? "");
+              setCommentOpen(false);
               setNoteOpen((v) => !v);
             }}
           >
             Note
           </button>
+          {!isLocalFile && (
+            <button
+              type="button"
+              className={selectedOverlay.comments.length > 0 || selectedOverlay.commentChange ? "active" : ""}
+              title="Add comment pinned to cell"
+              onClick={() => {
+                setCommentDraft("");
+                setNoteOpen(false);
+                setCommentOpen((v) => !v);
+              }}
+            >
+              Comment
+            </button>
+          )}
           <button type="button" title={`Insert row at ${selectedCoord.row + 1}`} onClick={() => onInsertRow(selectedCoord.row + 1)}>
             + Row
           </button>
@@ -313,6 +336,37 @@ export function Grid({
               </button>
             )}
             <button type="button" onClick={() => setNoteOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {commentOpen && !isLocalFile && (
+        <div className="note-popover comment-popover">
+          <label className="quiet" htmlFor="cell-comment-input">
+            Comment pinned to {selectedCell}
+          </label>
+          <textarea
+            id="cell-comment-input"
+            value={commentDraft}
+            rows={2}
+            placeholder="Write a comment for this cell"
+            onChange={(e) => setCommentDraft(e.target.value)}
+          />
+          <div className="row">
+            <button
+              type="button"
+              className="primary"
+              disabled={!commentDraft.trim()}
+              onClick={() => {
+                onCommentCell(selectedCell, commentDraft.trim());
+                setCommentOpen(false);
+              }}
+            >
+              Add comment
+            </button>
+            <button type="button" onClick={() => setCommentOpen(false)}>
               Cancel
             </button>
           </div>
@@ -384,7 +438,9 @@ export function Grid({
                     const pendingVal = ov.valueChange !== null;
                     const pendingFmt = ov.formatChange !== null;
                     const pendingNote = ov.noteChange !== null;
-                    const linkedChangeId = ov.valueChange?.id ?? ov.noteChange?.id ?? ov.formatChange?.id ?? dr.insertedBy;
+                    const hasComment = ov.comments.length > 0 || ov.commentChange !== null;
+                    const linkedChangeId =
+                      ov.valueChange?.id ?? ov.noteChange?.id ?? ov.commentChange?.id ?? ov.formatChange?.id ?? dr.insertedBy;
 
                     const cellStyle: CSSProperties = {};
                     if (ov.format.bold) cellStyle.fontWeight = 700;
@@ -410,6 +466,8 @@ export function Grid({
                     const tooltip = [
                       ov.value.kind === "formula" ? `Formula: ${ov.value.formula}` : null,
                       ov.note ? `Note: ${ov.note}` : null,
+                      ...ov.comments.map((t) => `Comment (${t.author}): ${t.content}`),
+                      ov.commentChange ? `Pending comment: ${ov.commentChange.content}` : null,
                     ]
                       .filter(Boolean)
                       .join("\n");
@@ -429,7 +487,11 @@ export function Grid({
                         onDoubleClick={() => startEdit(addr)}
                         onKeyDown={(e) => handleCellKeyDown(e, addr)}
                       >
-                        {ov.note && <span className={`note-corner ${pendingNote ? "pending" : ""}`} />}
+                        {hasComment ? (
+                          <span className={`comment-corner ${ov.commentChange ? "pending" : ""}`} />
+                        ) : (
+                          ov.note && <span className={`note-corner ${pendingNote ? "pending" : ""}`} />
+                        )}
                         {isEditing ? (
                           <input
                             ref={cellInputRef}

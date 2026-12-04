@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -269,6 +270,7 @@ test("expired sign-in shows Sign in button in view, and deleteRows + drop restor
 
   const frame = view(page);
   await expect(frame.locator(".problem")).toContainText("Sign in a Google account");
+  await mirador.untilFramePainted(page, page.locator(".canvas-panel:visible .canvas-frame.app iframe"));
   // Clear expired before clicking Sign in so token refresh works after re-login.
   writeFileSync(join(gcloud.folder, "expired"), "");
   await frame.locator(".problem").getByRole("button", { name: "Sign in a Google account" }).click();
@@ -349,4 +351,111 @@ test.describe("phone / narrow layout", () => {
     await expect(frame.locator(".sidebar.narrow.folded .slim-bar")).toBeVisible();
     await expect(frame.locator(".slim-bar").getByRole("button", { name: "Send (1)" })).toBeEnabled();
   });
+});
+
+test("cell-pinned comments: read, reply, resolve, add new comment, approve and send", async ({ page }) => {
+  google.spreadsheet.sheets![0]!.commentAnchors = [
+    {
+      anchorId: "anc-b2",
+      range: { sheetId: 42, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 1, endColumnIndex: 2 },
+    },
+  ];
+  google.spreadsheet.comments = [
+    {
+      commentId: "doco.c1",
+      anchorId: "anc-b2",
+      status: "OPEN",
+      headPost: { postId: "doco.c1", content: "Is $10.50 final?", author: { displayName: "Ben" } },
+      replies: [],
+    },
+  ];
+
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-sheets", file: "comments.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  const frame = view(page);
+  await expect(frame.locator('[data-cell="B2"] .comment-corner')).toBeVisible();
+
+  // Open Comments tab, reply to Ben's thread, and resolve it.
+  await frame.getByRole("tab", { name: /^Comments/ }).click();
+  await expect(frame.locator('[data-comment-id="doco.c1"]')).toContainText("Is $10.50 final?");
+  await frame.getByLabel("Reply to B2").fill("Yes, confirmed");
+  await frame.locator('[data-comment-id="doco.c1"]').getByRole("button", { name: "Reply" }).click();
+  await frame.locator('[data-comment-id="doco.c1"]').getByRole("button", { name: "Resolve" }).click();
+
+  // Agent proposes a new cell-pinned comment on B4.
+  await tool(conv, "apply", { op: { op: "comment", cell: "B4", content: "Check total formula" } });
+
+  // Switch back to To send, approve all, and send.
+  await frame.getByRole("tab", { name: /^To send/ }).click();
+  await expect(frame.locator(".change-card")).toHaveCount(3);
+  await frame.getByRole("button", { name: "Approve all" }).click();
+  await frame.getByRole("button", { name: /Send to Google Sheets \(3\)/ }).click();
+  await expect(frame.locator(".task.done")).toContainText("Sent 3 changes");
+
+  expect(google.batches).toHaveLength(1);
+  const sentJson = JSON.stringify(google.batches[0]!.requests);
+  expect(sentJson).toContain('"addCommentReply":{"commentId":"doco.c1","post":{"content":"Yes, confirmed"}}');
+  expect(sentJson).toContain('"addCommentReply":{"commentId":"doco.c1","post":{"commentAction":"RESOLVE"}}');
+  expect(sentJson).toContain('"insertComment":{"content":"Check total formula","coordinate":{"sheetId":42,"rowIndex":3,"columnIndex":1}}');
+});
+
+test("local .xlsx workbook opens via documentFor, edits, saves to disk, and undoes last save", async ({ page }) => {
+  const xlsxPath = join(host.projectDir, "local-budget.xlsx");
+  const runBun = (script: string) =>
+    execFileSync("bun", ["-e", script, xlsxPath], { cwd: pluginDir, encoding: "utf8" }).trim();
+
+  runBun(`
+    import ExcelJS from "exceljs";
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet("Budget");
+    ws.addRow(["Item", "Amount"]);
+    ws.addRow(["Apples", 10.5]);
+    ws.addRow(["Total", { formula: "SUM(B2:B2)", result: 10.5 }]);
+    await wb.xlsx.writeFile(process.argv[1]);
+  `);
+
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-sheets", file: "local-budget.xlsx" });
+  await tool(conv, "app_run", { task: "pull" });
+
+  const frame = view(page);
+  await expect(frame.locator("h2")).toHaveText("local-budget.xlsx");
+  await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
+
+  // Agent proposes a value edit and note on the local .xlsx workbook.
+  await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 25 } });
+  await tool(conv, "apply", { op: { op: "note", cell: "B2", note: "Updated locally" } });
+
+  await frame.getByRole("button", { name: "Approve all" }).click();
+  await frame.getByRole("button", { name: /Save to \.xlsx \(2\)/ }).click();
+  await expect(frame.locator(".task.done")).toContainText("Saved 2 changes to local-budget.xlsx");
+
+  // Verify the file on disk was actually updated.
+  const saved = JSON.parse(
+    runBun(`
+      import ExcelJS from "exceljs";
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.readFile(process.argv[1]);
+      const cell = wb.getWorksheet("Budget").getRow(2).getCell(2);
+      console.log(JSON.stringify({ value: cell.value, note: cell.note }));
+    `),
+  );
+  expect(saved).toEqual({ value: 25, note: "Updated locally" });
+
+  // Undo last save restores original 10.5 on disk!
+  await frame.getByRole("button", { name: "Undo last save" }).click();
+  await expect(frame.locator(".task.done")).toContainText("Undid the last send");
+  const restored = JSON.parse(
+    runBun(`
+      import ExcelJS from "exceljs";
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.readFile(process.argv[1]);
+      const cell = wb.getWorksheet("Budget").getRow(2).getCell(2);
+      console.log(JSON.stringify({ value: cell.value }));
+    `),
+  );
+  expect(restored.value).toBe(10.5);
 });

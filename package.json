@@ -9,6 +9,7 @@
     "e2e": "scripts/e2e.sh"
   },
   "dependencies": {
+    "exceljs": "^4.4.0",
     "react": "19",
     "react-dom": "19"
   },

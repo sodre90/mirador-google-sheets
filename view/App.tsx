@@ -10,6 +10,7 @@ import { Sidebar } from "./Sidebar.tsx";
 export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const { document: doc, problem, task } = state;
   const busy = task?.state === "running";
+  const isLocalFile = Boolean(doc.localFile);
 
   const [urlInput, setUrlInput] = useState(doc.url ?? "");
   const [rangeInput, setRangeInput] = useState(doc.window.range);
@@ -156,16 +157,18 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                 </button>
                 {menuOpen && (
                   <div className="menu" onMouseLeave={() => setMenuOpen(false)}>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        window.mirador.run("sign-in");
-                      }}
-                    >
-                      {SIGN_IN}
-                    </button>
+                    {!isLocalFile && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          window.mirador.run("sign-in");
+                        }}
+                      >
+                        {SIGN_IN}
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy}
@@ -185,7 +188,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                           window.mirador.run("undo-send");
                         }}
                       >
-                        Undo last send
+                        {isLocalFile ? "Undo last save" : "Undo last send"}
                       </button>
                     )}
                   </div>
@@ -223,45 +226,61 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
       {!doc.snapshot || !grid ? (
         <main className="empty-state">
           <div className="empty-card">
-            <h3>Open a Google Sheet</h3>
-            <p className="quiet">
-              Paste a Google Sheets link below, or ask your agent to link and pull a sheet. Sign-in is shared with the Google Docs plugin.
-            </p>
-            <div className="field-row">
-              <input
-                aria-label="Google Sheet URL"
-                className="url-input"
-                placeholder="https://docs.google.com/spreadsheets/d/…/edit"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") applyLinkAndPull();
-                }}
-              />
-              <input
-                aria-label="Range"
-                className="range-input"
-                placeholder="A1:Z100"
-                value={rangeInput}
-                onChange={(e) => setRangeInput(e.target.value)}
-              />
-            </div>
-            <div className="row">
-              <button
-                type="button"
-                className="primary"
-                disabled={busy || (!urlInput.trim() && !doc.spreadsheetId)}
-                onClick={() => {
-                  if (urlInput.trim() && urlInput.trim() !== doc.url) applyLinkAndPull();
-                  else window.mirador.run("pull");
-                }}
-              >
-                Read the sheet
-              </button>
-              <button type="button" disabled={busy} onClick={() => window.mirador.run("sign-in")}>
-                {SIGN_IN}
-              </button>
-            </div>
+            {isLocalFile ? (
+              <>
+                <h3>Open local workbook</h3>
+                <p className="quiet">
+                  Linked to <code>{doc.localFile}</code>. Click below to load its cells into the grid.
+                </p>
+                <div className="row">
+                  <button type="button" className="primary" disabled={busy} onClick={() => window.mirador.run("pull")}>
+                    Read the sheet
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <h3>Open a Google Sheet</h3>
+                <p className="quiet">
+                  Paste a Google Sheets link below, or ask your agent to link and pull a sheet. Sign-in is shared with the Google Docs plugin.
+                </p>
+                <div className="field-row">
+                  <input
+                    aria-label="Google Sheet URL"
+                    className="url-input"
+                    placeholder="https://docs.google.com/spreadsheets/d/…/edit"
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") applyLinkAndPull();
+                    }}
+                  />
+                  <input
+                    aria-label="Range"
+                    className="range-input"
+                    placeholder="A1:Z100"
+                    value={rangeInput}
+                    onChange={(e) => setRangeInput(e.target.value)}
+                  />
+                </div>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy || (!urlInput.trim() && !doc.spreadsheetId)}
+                    onClick={() => {
+                      if (urlInput.trim() && urlInput.trim() !== doc.url) applyLinkAndPull();
+                      else window.mirador.run("pull");
+                    }}
+                  >
+                    Read the sheet
+                  </button>
+                  <button type="button" disabled={busy} onClick={() => window.mirador.run("sign-in")}>
+                    {SIGN_IN}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </main>
       ) : (
@@ -270,6 +289,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             snapshot={doc.snapshot}
             grid={grid}
             changes={doc.changes}
+            isLocalFile={isLocalFile}
             selectedCell={selectedCell}
             activeChangeId={activeChangeId}
             highlightedCells={highlightedCells}
@@ -293,6 +313,9 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             onNoteCell={(addr, note) => {
               window.mirador.apply({ op: "note", cell: addr, note });
             }}
+            onCommentCell={(addr, content) => {
+              window.mirador.apply({ op: "comment", cell: addr, content });
+            }}
             onInsertRow={(atRow) => {
               window.mirador.apply({ op: "insertRows", atRow, count: 1 });
             }}
@@ -302,7 +325,9 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
           />
           <Sidebar
             changes={doc.changes}
+            comments={doc.snapshot.comments ?? []}
             lastSend={doc.lastSend ?? null}
+            isLocalFile={isLocalFile}
             activeChangeId={activeChangeId}
             busy={busy}
             narrow={narrow}
@@ -317,11 +342,14 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                 setSelectedCell(formatCell(r.startRow, r.startCol));
               }
             }}
+            onJumpCell={(cell) => setSelectedCell(cell)}
             onApprove={(id, approved) => window.mirador.apply({ op: "approve", id, approved })}
             onApproveAll={() => window.mirador.apply({ op: "approveAll", approved: true })}
             onDrop={(id) => window.mirador.apply({ op: "drop", id })}
             onSend={() => window.mirador.run("push")}
             onUndoSend={() => window.mirador.run("undo-send")}
+            onReplyComment={(commentId, content) => window.mirador.apply({ op: "reply", commentId, content })}
+            onResolveComment={(commentId, resolved) => window.mirador.apply({ op: "resolveComment", commentId, resolved })}
           />
         </main>
       )}

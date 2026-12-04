@@ -24,12 +24,15 @@ import {
   type Change,
   type ChangeAuthor,
   type ClearChange,
+  type CommentChange,
   type DeleteRowsChange,
   type FormatChange,
   type GoogleSheet,
   type InsertRowsChange,
   type NoteChange,
   type NumberFormat,
+  type ReplyChange,
+  type ResolveCommentChange,
   type SetChange,
   type Snapshot,
 } from "./document.ts";
@@ -52,6 +55,9 @@ export function parseDocument(text: string): GoogleSheet {
     doc.spreadsheetId = typeof obj.spreadsheetId === "string" ? obj.spreadsheetId : spreadsheetIdFromUrl(doc.url);
   } else if (typeof obj.spreadsheetId === "string" && obj.spreadsheetId.trim()) {
     doc.spreadsheetId = obj.spreadsheetId.trim();
+  }
+  if (typeof obj.localFile === "string" && obj.localFile.trim()) {
+    doc.localFile = obj.localFile.trim();
   }
   if (obj.window && typeof obj.window === "object") {
     doc.window = {
@@ -112,7 +118,8 @@ function cellChangeRowSpan(change: Change): { startRow: number; endRow: number }
       const r = parseA1Range(change.range);
       return { startRow: r.startRow, endRow: r.endRow };
     }
-    case "note": {
+    case "note":
+    case "comment": {
       const p = parseCell(change.cell);
       return { startRow: p.row, endRow: p.row + 1 };
     }
@@ -151,7 +158,8 @@ function shiftCellChangeRows(change: Change, delta: number): Change {
       }
       return { ...change, range: formatRect(nextRect), before: nextBefore };
     }
-    case "note": {
+    case "note":
+    case "comment": {
       const p = parseCell(change.cell);
       return { ...change, cell: formatCell(p.row + delta, p.col) };
     }
@@ -311,8 +319,29 @@ export function applyOperation(
     }
 
     case "link": {
+      if (typeof op.file === "string" && op.file.trim()) {
+        const localFile = op.file.trim();
+        if (!/\.xlsx$/i.test(localFile)) {
+          throw new Error(`Local spreadsheet must be an .xlsx file (got "${localFile}").`);
+        }
+        const tab = op.tab === undefined ? document.window.tab : typeof op.tab === "string" && op.tab.trim() ? op.tab.trim() : null;
+        const range =
+          op.range === undefined ? document.window.range : typeof op.range === "string" && op.range.trim() ? formatRect(parseA1Range(op.range)) : DEFAULT_RANGE;
+        const sameFile = document.localFile === localFile;
+        const next: GoogleSheet = {
+          ...document,
+          url: null,
+          spreadsheetId: null,
+          localFile,
+          window: { tab: sameFile ? tab : op.tab === undefined ? null : tab, range },
+          snapshot: sameFile ? document.snapshot : null,
+          changes: sameFile ? document.changes : [],
+          lastSend: sameFile ? (document.lastSend ?? null) : null,
+        };
+        return { document: next, inverse, summary: `Linked local workbook ${localFile}` };
+      }
       if (typeof op.url !== "string" || !op.url.trim()) {
-        throw new Error('link requires a "url" string, e.g. "https://docs.google.com/spreadsheets/d/<id>/edit".');
+        throw new Error('link requires a "url" string or a local .xlsx "file" path.');
       }
       const spreadsheetId = spreadsheetIdFromUrl(op.url);
       if (!spreadsheetId) {
@@ -324,11 +353,12 @@ export function applyOperation(
       const tab = op.tab === undefined ? document.window.tab : typeof op.tab === "string" && op.tab.trim() ? op.tab.trim() : null;
       const range =
         op.range === undefined ? document.window.range : typeof op.range === "string" && op.range.trim() ? formatRect(parseA1Range(op.range)) : DEFAULT_RANGE;
-      const sameSheet = document.spreadsheetId === spreadsheetId;
+      const sameSheet = document.spreadsheetId === spreadsheetId && !document.localFile;
       const next: GoogleSheet = {
         ...document,
         url,
         spreadsheetId,
+        localFile: null,
         window: { tab: sameSheet ? tab : op.tab === undefined ? null : tab, range },
         snapshot: sameSheet ? document.snapshot : null,
         changes: sameSheet ? document.changes : [],
@@ -713,6 +743,85 @@ export function applyOperation(
       return { document: next, inverse, summary: changeSummary(change), touched: changeTouchedAddresses(change, next) };
     }
 
+    case "comment": {
+      const snapshot = requireSnapshot(document);
+      if (document.localFile) {
+        throw new Error('Threaded cell comments are for Google Sheets; on a local .xlsx workbook use the "note" operation instead.');
+      }
+      if (typeof op.cell !== "string" || !op.cell.trim()) throw new Error('comment requires "cell", e.g. "B2".');
+      if (typeof op.content !== "string" || !op.content.trim()) throw new Error('comment requires non-empty "content".');
+      const coord = parseCell(op.cell);
+      const cell = formatCell(coord.row, coord.col);
+      const assignee = typeof op.assignee === "string" && op.assignee.trim() ? op.assignee.trim() : null;
+      const who = asChangeAuthor(author);
+      const [id, nextId] = nextChangeId(document);
+      const change: CommentChange = {
+        id,
+        kind: "comment",
+        author: who,
+        approved: who === "you",
+        tab: snapshot.tab,
+        cell,
+        content: op.content.trim(),
+        ...(assignee ? { assignee } : {}),
+      };
+      const next: GoogleSheet = { ...document, changes: [...document.changes, change], nextId };
+      return { document: next, inverse, summary: changeSummary(change), touched: [cell] };
+    }
+
+    case "reply": {
+      const snapshot = requireSnapshot(document);
+      if (document.localFile) {
+        throw new Error("Comment replies are only supported on Google Sheets.");
+      }
+      if (typeof op.commentId !== "string" || !op.commentId.trim()) throw new Error('reply requires "commentId".');
+      if (typeof op.content !== "string" || !op.content.trim()) throw new Error('reply requires non-empty "content".');
+      const thread = (snapshot.comments ?? []).find((t) => t.commentId === op.commentId);
+      if (!thread) throw new Error(`No comment thread "${op.commentId}" on this tab.`);
+      const who = asChangeAuthor(author);
+      const [id, nextId] = nextChangeId(document);
+      const change: ReplyChange = {
+        id,
+        kind: "reply",
+        author: who,
+        approved: who === "you",
+        tab: snapshot.tab,
+        commentId: thread.commentId,
+        content: op.content.trim(),
+        cell: thread.cell,
+      };
+      const next: GoogleSheet = { ...document, changes: [...document.changes, change], nextId };
+      return { document: next, inverse, summary: changeSummary(change), touched: thread.cell ? [thread.cell] : undefined };
+    }
+
+    case "resolveComment": {
+      const snapshot = requireSnapshot(document);
+      if (document.localFile) {
+        throw new Error("Resolving comments is only supported on Google Sheets.");
+      }
+      if (typeof op.commentId !== "string" || !op.commentId.trim()) throw new Error('resolveComment requires "commentId".');
+      const thread = (snapshot.comments ?? []).find((t) => t.commentId === op.commentId);
+      if (!thread) throw new Error(`No comment thread "${op.commentId}" on this tab.`);
+      const resolved = op.resolved === undefined ? true : Boolean(op.resolved);
+      if ((thread.status === "RESOLVED") === resolved) {
+        return { document, inverse, summary: `Comment ${thread.commentId} is already ${resolved ? "resolved" : "open"}` };
+      }
+      const who = asChangeAuthor(author);
+      const [id, nextId] = nextChangeId(document);
+      const change: ResolveCommentChange = {
+        id,
+        kind: "resolveComment",
+        author: who,
+        approved: who === "you",
+        tab: snapshot.tab,
+        commentId: thread.commentId,
+        resolved,
+        cell: thread.cell,
+      };
+      const next: GoogleSheet = { ...document, changes: [...document.changes, change], nextId };
+      return { document: next, inverse, summary: changeSummary(change), touched: thread.cell ? [thread.cell] : undefined };
+    }
+
     case "approve": {
       requireUser(author, "approve or unapprove changes");
       if (typeof op.id !== "string") throw new Error('approve requires "id".');
@@ -753,7 +862,7 @@ export function applyOperation(
 
     default:
       throw new Error(
-        `Unknown operation "${op.op}". Supported ops: link, window, set, clear, note, format, insertRows, deleteRows, drop, approve, approveAll.`,
+        `Unknown operation "${op.op}". Supported ops: link, window, set, clear, note, format, insertRows, deleteRows, comment, reply, resolveComment, drop, approve, approveAll.`,
       );
   }
 }

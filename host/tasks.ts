@@ -14,6 +14,7 @@ import {
   SignInNeeded,
   tokenFor,
 } from "./google.ts";
+import { applyBatchToXlsx, readXlsxSnapshot } from "./xlsx.ts";
 
 const NOBODY_SIGNED_IN = `No Google account is signed in yet: sign in with ${SIGN_IN} in the view.`;
 
@@ -59,21 +60,26 @@ async function read(
 }
 
 export const pull: AppTask<GoogleSheet> = {
-  title: "Read the sheet from Google Sheets",
-  async run({ document, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
-    progress(null, "Reading the sheet");
-    const { snapshot } = await read(document, signal);
+  title: "Read the sheet from Google Sheets or local .xlsx",
+  async run({ document, file, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
+    progress(null, document.localFile ? `Reading ${document.localFile}` : "Reading the sheet");
+    const snapshot = document.localFile
+      ? await readXlsxSnapshot(file(document.localFile), document.window, Date.now())
+      : (await read(document, signal)).snapshot;
     await apply({ op: "pulled", snapshot });
     const count = Object.keys(snapshot.cells).length;
-    return `Read “${snapshot.title}” (${snapshot.tab} · ${formatRect(snapshot.range)}) as ${snapshot.account}: ${count} cell${count === 1 ? "" : "s"}.`;
+    const commentCount = (snapshot.comments ?? []).filter((c) => c.status === "OPEN").length;
+    const commentPart = commentCount > 0 ? `, ${commentCount} open comment${commentCount === 1 ? "" : "s"}` : "";
+    return `Read “${snapshot.title}” (${snapshot.tab} · ${formatRect(snapshot.range)}) as ${snapshot.account}: ${count} cell${count === 1 ? "" : "s"}${commentPart}.`;
   },
 };
 
 export const push: AppTask<GoogleSheet> = {
-  title: "Send the approved changes to Google Sheets",
-  async run({ document, author, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
+  title: "Send the approved changes to Google Sheets or save to local .xlsx",
+  async run({ document, author, file, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
+    const dest = document.localFile ? document.localFile : "Google Sheets";
     if (author.kind !== "you") {
-      throw new Error("Only the user sends changes to Google Sheets, with Send in the view. Ask them to review and approve the pending changes.");
+      throw new Error(`Only the user sends changes to ${dest}, with Send/Save in the view. Ask them to review and approve the pending changes.`);
     }
     if (!document.changes.some((c) => c.approved)) {
       throw new Error("Nothing is approved yet: approve the changes to send first.");
@@ -82,40 +88,57 @@ export const push: AppTask<GoogleSheet> = {
       throw new Error("Read the sheet before sending changes.");
     }
 
-    progress(null, "Checking Google Sheets for conflicts");
-    const { snapshot: fresh, token } = await read(document, signal);
+    progress(null, `Checking ${dest} for conflicts`);
+    let fresh: Snapshot;
+    let token: string | null = null;
+    if (document.localFile) {
+      fresh = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), document.snapshot.tab);
+    } else {
+      const res = await read(document, signal);
+      fresh = res.snapshot;
+      token = res.token;
+    }
+
     const plan = planPush(document, fresh);
 
     let latest = fresh;
     if (plan.requests.length > 0) {
-      progress(null, `Sending ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"}`);
-      await batchUpdate(token, document.spreadsheetId!, plan.requests, signal);
-      progress(null, "Reading the updated sheet");
-      try {
-        ({ snapshot: latest } = await read(document, signal));
-      } catch {
-        // The batchUpdate succeeded even if the follow-up read failed; keep the last known snapshot.
+      progress(null, `${document.localFile ? "Saving" : "Sending"} ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"}`);
+      if (document.localFile) {
+        await applyBatchToXlsx(file(document.localFile), fresh.tab, plan.requests);
+        progress(null, `Reading updated ${document.localFile}`);
+        latest = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), fresh.tab);
+      } else {
+        await batchUpdate(token!, document.spreadsheetId!, plan.requests, signal);
+        progress(null, "Reading the updated sheet");
+        try {
+          ({ snapshot: latest } = await read(document, signal));
+        } catch {
+          // The batchUpdate succeeded even if the follow-up read failed; keep the last known snapshot.
+        }
       }
     }
 
     await apply({ op: "pushed", snapshot: latest, sent: plan.sent, problems: plan.problems, lastSend: plan.lastSend });
 
+    const verb = document.localFile ? "Saved" : "Sent";
     const problemCount = Object.keys(plan.problems).length;
     if (plan.sent.length === 0 && problemCount > 0) {
-      return `Nothing sent: ${problemCount} change${problemCount === 1 ? "" : "s"} conflicted with newer edits in Google Sheets and stayed pending.`;
+      return `Nothing ${verb.toLowerCase()}: ${problemCount} change${problemCount === 1 ? "" : "s"} conflicted with newer edits in ${dest} and stayed pending.`;
     }
     if (problemCount > 0) {
-      return `Sent ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"}; ${problemCount} conflicted and stayed pending.`;
+      return `${verb} ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"}; ${problemCount} conflicted and stayed pending.`;
     }
-    return `Sent ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"} to Google Sheets.`;
+    return `${verb} ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"} to ${dest}.`;
   },
 };
 
 export const undoSend: AppTask<GoogleSheet> = {
-  title: "Undo the last send to Google Sheets",
-  async run({ document, author, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
+  title: "Undo the last send to Google Sheets or local .xlsx",
+  async run({ document, author, file, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
+    const dest = document.localFile ? document.localFile : "Google Sheets";
     if (author.kind !== "you") {
-      throw new Error("Only the user can undo the last send to Google Sheets.");
+      throw new Error(`Only the user can undo the last send to ${dest}.`);
     }
     const lastSend = document.lastSend;
     if (!lastSend) {
@@ -123,22 +146,35 @@ export const undoSend: AppTask<GoogleSheet> = {
     }
 
     progress(null, "Checking whether those cells changed since the send");
-    const { snapshot: fresh, token } = await read(document, signal, lastSend.tab);
+    let fresh: Snapshot;
+    let token: string | null = null;
+    if (document.localFile) {
+      fresh = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), lastSend.tab);
+    } else {
+      const res = await read(document, signal, lastSend.tab);
+      fresh = res.snapshot;
+      token = res.token;
+    }
     const plan = planUndoSend(lastSend, fresh);
 
     if (plan.requests.length === 0) {
-      throw new Error(`Couldn't undo the last send because those cells changed in Google Sheets: ${plan.skipped.join("; ")}.`);
+      throw new Error(`Couldn't undo the last send because those cells changed in ${dest}: ${plan.skipped.join("; ")}.`);
     }
 
     progress(null, "Restoring previous values, notes and formats");
-    await batchUpdate(token, document.spreadsheetId!, plan.requests, signal);
-
-    progress(null, "Reading the restored sheet");
     let latest = fresh;
-    try {
-      ({ snapshot: latest } = await read(document, signal, lastSend.tab));
-    } catch {
-      // Undo batchUpdate succeeded even if the follow-up read failed.
+    if (document.localFile) {
+      await applyBatchToXlsx(file(document.localFile), lastSend.tab, plan.requests);
+      progress(null, `Reading restored ${document.localFile}`);
+      latest = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), lastSend.tab);
+    } else {
+      await batchUpdate(token!, document.spreadsheetId!, plan.requests, signal);
+      progress(null, "Reading the restored sheet");
+      try {
+        ({ snapshot: latest } = await read(document, signal, lastSend.tab));
+      } catch {
+        // Undo batchUpdate succeeded even if the follow-up read failed.
+      }
     }
 
     await apply({ op: "undoneSend", snapshot: latest });

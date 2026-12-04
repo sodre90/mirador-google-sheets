@@ -6,6 +6,8 @@ import {
   type CellSnapshot,
   type CellValue,
   type Change,
+  type CommentChange,
+  type CommentThread,
   type DeleteRowsChange,
   type FormatChange,
   type GoogleSheet,
@@ -49,6 +51,10 @@ export interface CellOverlay {
   noteChange: NoteChange | null;
   /** Pending format change touching this cell, if any. */
   formatChange: FormatChange | null;
+  /** Open comment threads pinned to this cell. */
+  comments: CommentThread[];
+  /** Pending new comment pinned to this cell, if any. */
+  commentChange: CommentChange | null;
 }
 
 export interface ProjectedGrid {
@@ -80,8 +86,10 @@ function initialRowCount(snapshot: Snapshot, changes: Change[]): number {
     if (c.tab !== snapshot.tab) continue;
     if (c.kind === "insertRows") maxRow = Math.max(maxRow, c.atRow + c.count + 5);
     else if (c.kind === "deleteRows") maxRow = Math.max(maxRow, c.startRow + c.count + 5);
-    else if (c.kind === "note") maxRow = Math.max(maxRow, parseCell(c.cell).row + 2);
-    else maxRow = Math.max(maxRow, parseA1Range(c.range).endRow + 2);
+    else if (c.kind === "note" || c.kind === "comment") maxRow = Math.max(maxRow, parseCell(c.cell).row + 2);
+    else if (c.kind === "reply" || c.kind === "resolveComment") {
+      if (c.cell) maxRow = Math.max(maxRow, parseCell(c.cell).row + 2);
+    } else maxRow = Math.max(maxRow, parseA1Range(c.range).endRow + 2);
   }
   return maxRow;
 }
@@ -208,6 +216,12 @@ export function cellOverlayAt(
   let beforeValue: CellValue | null = null;
   let noteChange: NoteChange | null = null;
   let formatChange: FormatChange | null = null;
+  let commentChange: CommentChange | null = null;
+
+  const baseAddr = origin && origin.kind === "base" ? formatCell(origin.baseRow, col) : null;
+  const comments = baseAddr
+    ? (snapshot.comments ?? []).filter((t) => t.status === "OPEN" && t.cell === baseAddr)
+    : [];
 
   const addr = formatCell(virtualRow, col);
   for (const c of changes) {
@@ -234,6 +248,8 @@ export function cellOverlayAt(
         note = c.note;
         noteChange = c;
       }
+    } else if (c.kind === "comment") {
+      if (c.cell === addr) commentChange = c;
     } else if (c.kind === "format") {
       const rect = parseA1Range(c.range);
       if (virtualRow >= rect.startRow && virtualRow < rect.endRow && col >= rect.startCol && col < rect.endCol) {
@@ -243,7 +259,7 @@ export function cellOverlayAt(
     }
   }
 
-  return { base, value, formatted, note, format, valueChange, beforeValue, noteChange, formatChange };
+  return { base, value, formatted, note, format, valueChange, beforeValue, noteChange, formatChange, comments, commentChange };
 }
 
 export function mergeFormat(base: CellFormat, patch: CellFormat): CellFormat {
@@ -263,7 +279,11 @@ export function changeTouchedAddresses(change: Change, sheet: GoogleSheet): stri
     case "format":
       return rectCells(parseA1Range(change.range)).map((c) => c.address);
     case "note":
+    case "comment":
       return [change.cell];
+    case "reply":
+    case "resolveComment":
+      return change.cell ? [change.cell] : [];
     case "insertRows": {
       const startCol = sheet.snapshot?.range.startCol ?? 0;
       return [formatCell(change.atRow - 1, startCol)];
@@ -291,7 +311,7 @@ export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, chang
       const r = parseA1Range(c.range);
       maxRow = Math.max(maxRow, r.endRow - 1);
       maxCol = Math.max(maxCol, r.endCol - 1);
-    } else if (c.kind === "note") {
+    } else if (c.kind === "note" || c.kind === "comment") {
       const p = parseCell(c.cell);
       maxRow = Math.max(maxRow, p.row);
       maxCol = Math.max(maxCol, p.col);
@@ -345,6 +365,12 @@ export function changeSummary(change: Change): string {
       return `Insert ${change.count === 1 ? "1 row" : `${change.count} rows`} at row ${change.atRow}`;
     case "deleteRows":
       return `Delete ${change.count === 1 ? `row ${change.startRow}` : `rows ${change.startRow}–${change.startRow + change.count - 1}`}`;
+    case "comment":
+      return `Comment on ${change.cell}`;
+    case "reply":
+      return `Reply to comment${change.cell ? ` on ${change.cell}` : ""}`;
+    case "resolveComment":
+      return `${change.resolved ? "Resolve" : "Reopen"} comment${change.cell ? ` on ${change.cell}` : ""}`;
   }
 }
 

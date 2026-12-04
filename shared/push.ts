@@ -242,6 +242,19 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
           }
         }
       }
+    } else if (c.kind === "comment") {
+      const p = parseCell(c.cell);
+      const origin = grid.activeRows[p.row];
+      if (!origin) {
+        conflict = `Cell ${c.cell} is outside the sheet.`;
+      } else if (origin.kind === "inserted" && !sendingInsertIds.has(origin.byChangeId)) {
+        conflict = `Depends on row insert ${origin.byChangeId}, which isn't being sent.`;
+      }
+    } else if (c.kind === "reply" || c.kind === "resolveComment") {
+      const thread = (fresh.comments ?? []).find((t) => t.commentId === c.commentId);
+      if (!thread) {
+        conflict = `Comment thread ${c.commentId} no longer exists in Google Sheets.`;
+      }
     }
 
     if (conflict) problems[c.id] = conflict;
@@ -458,11 +471,39 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
         });
       }
       sent.push(c.id);
+    } else if (c.kind === "comment") {
+      const p = parseCell(c.cell);
+      const postRow = targetRowFor(p.row);
+      requests.push({
+        insertComment: {
+          content: c.content,
+          coordinate: { sheetId: fresh.sheetId, rowIndex: postRow, columnIndex: p.col },
+          ...(c.assignee ? { assigneeEmailAddress: c.assignee } : {}),
+        },
+      });
+      sent.push(c.id);
+    } else if (c.kind === "reply") {
+      requests.push({
+        addCommentReply: {
+          commentId: c.commentId,
+          post: { content: c.content },
+        },
+      });
+      sent.push(c.id);
+    } else if (c.kind === "resolveComment") {
+      requests.push({
+        addCommentReply: {
+          commentId: c.commentId,
+          post: { commentAction: c.resolved ? "RESOLVE" : "REOPEN" },
+        },
+      });
+      sent.push(c.id);
     }
   }
 
+  const hasUndoableData = undoCellMap.size > 0 || rowOpsUndo.length > 0;
   const lastSend: LastSend | null =
-    sent.length > 0
+    sent.length > 0 && hasUndoableData
       ? {
           sentAt: Date.now(),
           sheetId: fresh.sheetId,

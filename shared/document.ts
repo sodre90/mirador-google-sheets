@@ -44,6 +44,24 @@ export interface CellSnapshot {
   format?: CellFormat;
 }
 
+export interface CommentReply {
+  postId: string;
+  content: string;
+  author: string;
+  createTime?: string;
+}
+
+export interface CommentThread {
+  commentId: string;
+  /** Canonical A1 cell address (e.g. "B2") where the comment is pinned, or null if unanchored. */
+  cell: string | null;
+  content: string;
+  author: string;
+  status: "OPEN" | "RESOLVED";
+  createTime?: string;
+  replies: CommentReply[];
+}
+
 export interface Snapshot {
   title: string;
   locale: string | null;
@@ -55,6 +73,8 @@ export interface Snapshot {
   range: GridRect;
   /** Sparse map of canonical A1 addresses (e.g. "B4") in `tab` within `range`. */
   cells: Record<string, CellSnapshot>;
+  /** Cell-pinned comment threads on the active tab (Google Sheets v4). */
+  comments?: CommentThread[];
 }
 
 export type ChangeAuthor = "agent" | "you";
@@ -113,7 +133,37 @@ export interface DeleteRowsChange extends ChangeBase {
   before: Record<string, CellValue>;
 }
 
-export type Change = SetChange | ClearChange | NoteChange | FormatChange | InsertRowsChange | DeleteRowsChange;
+export interface CommentChange extends ChangeBase {
+  kind: "comment";
+  cell: string;
+  content: string;
+  assignee?: string | null;
+}
+
+export interface ReplyChange extends ChangeBase {
+  kind: "reply";
+  commentId: string;
+  content: string;
+  cell?: string | null;
+}
+
+export interface ResolveCommentChange extends ChangeBase {
+  kind: "resolveComment";
+  commentId: string;
+  resolved: boolean;
+  cell?: string | null;
+}
+
+export type Change =
+  | SetChange
+  | ClearChange
+  | NoteChange
+  | FormatChange
+  | InsertRowsChange
+  | DeleteRowsChange
+  | CommentChange
+  | ReplyChange
+  | ResolveCommentChange;
 
 export interface SentCellUndo {
   /** 0-based post-send row index in `tab`. */
@@ -148,6 +198,8 @@ export interface GoogleSheet {
   version: 1;
   url: string | null;
   spreadsheetId: string | null;
+  /** Local .xlsx file path relative to this .gsheet sidecar's folder, when editing a local workbook. */
+  localFile?: string | null;
   window: SheetWindow;
   snapshot: Snapshot | null;
   changes: Change[];
@@ -155,11 +207,19 @@ export interface GoogleSheet {
   nextId: number;
 }
 
-export function newDocument(): GoogleSheet {
+/** Sidecar .gsheet document for a local .xlsx workbook opened directly with app_open. */
+export function sheetDocumentFor(file: string): string | null {
+  if (/\.xlsx$/i.test(file)) return file.replace(/\.xlsx$/i, ".gsheet");
+  return null;
+}
+
+export function newDocument(openedFile?: string): GoogleSheet {
+  const localFile = openedFile && /\.xlsx$/i.test(openedFile) ? openedFile : null;
   return {
     version: 1,
     url: null,
     spreadsheetId: null,
+    localFile,
     window: { tab: null, range: DEFAULT_RANGE },
     snapshot: null,
     changes: [],

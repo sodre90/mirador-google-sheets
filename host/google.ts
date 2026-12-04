@@ -102,7 +102,7 @@ export const getMetadata = (token: string, spreadsheetId: string, signal?: Abort
 export const getSpreadsheetRange = (token: string, spreadsheetId: string, qualifiedRange: string, signal?: AbortSignal) =>
   call<GoogleSpreadsheetResponse>(
     token,
-    `/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?ranges=${encodeURIComponent(qualifiedRange)}&includeGridData=true&fields=${encodeURIComponent(GRID_FIELDS)}`,
+    `/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?ranges=${encodeURIComponent(qualifiedRange)}&includeGridData=true&commentsViewMode=COMMENTS_VIEW_MODE_INCLUDED&fields=${encodeURIComponent(GRID_FIELDS)}`,
     { signal },
   );
 

@@ -15,14 +15,15 @@ function formatTags(fmt?: CellFormat): string[] {
 export function describeDocument(doc: GoogleSheet): string {
   const lines: string[] = [];
 
-  if (!doc.spreadsheetId) {
-    lines.push("No Google Sheet is linked yet.");
-    lines.push('Apply { "op": "link", "url": "https://docs.google.com/spreadsheets/d/<id>/edit", "tab": "<optional tab>", "range": "A1:Z100" }, then run the task "pull".');
+  if (!doc.spreadsheetId && !doc.localFile) {
+    lines.push("No Google Sheet or local .xlsx workbook is linked yet.");
+    lines.push('Apply { "op": "link", "url": "https://docs.google.com/spreadsheets/d/<id>/edit", "tab": "<optional tab>", "range": "A1:Z100" } (or { "op": "link", "file": "budget.xlsx" }), then run the task "pull".');
     return lines.join("\n");
   }
 
   if (!doc.snapshot) {
-    lines.push(`Linked to ${doc.url ?? doc.spreadsheetId} (window: ${doc.window.tab ?? "first tab"} · ${doc.window.range}).`);
+    const target = doc.localFile ? `local workbook ${doc.localFile}` : (doc.url ?? doc.spreadsheetId);
+    lines.push(`Linked to ${target} (window: ${doc.window.tab ?? "first tab"} · ${doc.window.range}).`);
     lines.push('Run the task "pull" to read the sheet.');
     return lines.join("\n");
   }
@@ -31,7 +32,7 @@ export function describeDocument(doc: GoogleSheet): string {
   const grid = projectGrid(snap, doc.changes);
 
   lines.push(`# ${snap.title}`);
-  lines.push(`URL: ${doc.url ?? snap.title}`);
+  lines.push(doc.localFile ? `Local file: ${doc.localFile}` : `URL: ${doc.url ?? snap.title}`);
   lines.push(`Account: ${snap.account}${snap.locale ? ` · Locale: ${snap.locale}` : ""}`);
   lines.push(`Active window: ${snap.tab} · ${formatRect(snap.range)}`);
   if (snap.tabs.length > 0) {
@@ -108,6 +109,22 @@ export function describeDocument(doc: GoogleSheet): string {
     }
   }
 
+  const allComments = snap.comments ?? [];
+  const openComments = allComments.filter((t) => t.status === "OPEN");
+  const resolvedCount = allComments.length - openComments.length;
+  if (allComments.length > 0) {
+    lines.push("");
+    lines.push(`## Comments (${openComments.length} open${resolvedCount > 0 ? `, ${resolvedCount} resolved` : ""})`);
+    for (const t of openComments) {
+      const where = t.cell ? `${t.cell}` : "sheet";
+      const replyInfo = t.replies.length > 0 ? ` (${t.replies.length} repl${t.replies.length === 1 ? "y" : "ies"})` : "";
+      lines.push(`- ${t.commentId} [${where}] ${t.author}: ${JSON.stringify(t.content)}${replyInfo}`);
+      for (const r of t.replies) {
+        lines.push(`  - ${r.author}: ${JSON.stringify(r.content)}`);
+      }
+    }
+  }
+
   lines.push("");
   if (doc.changes.length === 0) {
     lines.push("## Pending changes\nNone.");
@@ -130,6 +147,9 @@ export function describeDocument(doc: GoogleSheet): string {
   lines.push('- { "op": "set", "cell": "B2", "value": 42 } or { "op": "set", "range": "A2:B3", "values": [["Apples", 10.5], ["Total", "=SUM(B2:B2)"]] }');
   lines.push('- { "op": "clear", "range": "B2:B4" }');
   lines.push('- { "op": "note", "cell": "B4", "note": "Auto-summed" } (or null to remove)');
+  if (!doc.localFile) {
+    lines.push('- { "op": "comment", "cell": "B2", "content": "Check this figure" } | { "op": "reply", "commentId": "doco.…", "content": "Looks right" } | { "op": "resolveComment", "commentId": "doco.…" }');
+  }
   lines.push('- { "op": "format", "range": "A1:B1", "bold": true, "italic": false, "numberFormat": { "type": "CURRENCY", "pattern": "$#,##0.00" }, "fill": "#e8f0fe" }');
   lines.push('- { "op": "insertRows", "atRow": 3, "count": 1 } | { "op": "deleteRows", "startRow": 3, "count": 1 }');
   lines.push('- { "op": "window", "tab": "Sheet2", "range": "A1:Z100" } (then run task "pull")');
