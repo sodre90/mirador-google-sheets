@@ -342,4 +342,51 @@ describe("Google Sheets document & operations", () => {
     expect(json).toContain('"addCommentReply":{"commentId":"doco.c1","post":{"content":"Confirmed!"}}');
     expect(json).toContain('"addCommentReply":{"commentId":"doco.c1","post":{"commentAction":"RESOLVE"}}');
   });
+
+  test("supports insertCols and deleteCols with re-anchoring, batchUpdate planning, and undo-send", () => {
+    let doc = pulledDoc();
+    // Pending edit on B2 ($10.50 -> 15).
+    doc = applyOperation(doc, { op: "set", cell: "B2", value: 15 }, agent).document;
+    // Insert 1 column at B -> B2 re-anchors to C2!
+    doc = applyOperation(doc, { op: "insertCols", atCol: "B", count: 1 }, agent).document;
+    expect((doc.changes[0] as { range: string }).range).toBe("C2");
+
+    // Put a header in the newly inserted column B1.
+    doc = applyOperation(doc, { op: "set", cell: "B1", value: "Category" }, agent).document;
+    expect(() => applyOperation(doc, { op: "drop", id: "c2" }, you)).toThrow(/Drop pending change c3/);
+
+    doc = applyOperation(doc, { op: "approveAll" }, you).document;
+    const plan = planPush(doc, doc.snapshot!);
+    expect(Object.keys(plan.problems)).toHaveLength(0);
+    expect(plan.requests[0]).toMatchObject({
+      insertDimension: { range: { sheetId: 42, dimension: "COLUMNS", startIndex: 1, endIndex: 2 } },
+    });
+    const reqJson = JSON.stringify(plan.requests);
+    expect(reqJson).toContain('"columnIndex":2');
+    expect(reqJson).toContain('"stringValue":"Category"');
+
+    // Undo insertCols: clean post-send state deletes column B back out and restores C2.
+    const postSend: Snapshot = structuredClone(doc.snapshot!);
+    postSend.cells["B1"] = { input: { kind: "string", value: "Category" }, formatted: "Category" };
+    postSend.cells["C2"] = { input: { kind: "number", value: 15 }, formatted: "$15.00" };
+    delete postSend.cells["B2"];
+    delete postSend.cells["B3"];
+    delete postSend.cells["B4"];
+    const undo = planUndoSend(plan.lastSend!, postSend);
+    expect(undo.restoredColOps).toBe(1);
+    expect(JSON.stringify(undo.requests)).toContain('"dimension":"COLUMNS"');
+
+    // Delete column B and verify undo restores its cells.
+    let doc2 = pulledDoc();
+    doc2 = applyOperation(doc2, { op: "deleteCols", startCol: "B", count: 1 }, agent).document;
+    doc2 = applyOperation(doc2, { op: "approveAll" }, you).document;
+    const delPlan = planPush(doc2, doc2.snapshot!);
+    expect(delPlan.requests[0]).toMatchObject({
+      deleteDimension: { range: { sheetId: 42, dimension: "COLUMNS", startIndex: 1, endIndex: 2 } },
+    });
+    const undoDel = planUndoSend(delPlan.lastSend!, doc2.snapshot!);
+    expect(undoDel.restoredColOps).toBe(1);
+    expect(JSON.stringify(undoDel.requests)).toContain('"numberValue":10.5');
+    expect(JSON.stringify(undoDel.requests)).toContain('"formulaValue":"=SUM(B2:B3)"');
+  });
 });

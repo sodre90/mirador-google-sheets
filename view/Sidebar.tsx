@@ -50,6 +50,12 @@ function changeDetail(c: Change): string | null {
       const count = Object.keys(c.before).length;
       return count ? `Contains ${count} populated cell${count === 1 ? "" : "s"}` : "Empty row(s)";
     }
+    case "insertCols":
+      return `Shifts existing pending edits at/right of column ${c.atCol}`;
+    case "deleteCols": {
+      const count = Object.keys(c.before).length;
+      return count ? `Contains ${count} populated cell${count === 1 ? "" : "s"}` : "Empty column(s)";
+    }
     case "comment":
       return `“${c.content}”${c.assignee ? ` (assigned to ${c.assignee})` : ""}`;
     case "reply":

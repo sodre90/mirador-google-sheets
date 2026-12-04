@@ -1,4 +1,4 @@
-import { formatCell, parseA1Range, parseCell, rectCells, type GridRect } from "./a1.ts";
+import { formatCell, indexToCol, parseA1Range, parseCell, rectCells, type GridRect } from "./a1.ts";
 import {
   EMPTY_VALUE,
   formatCellValue,
@@ -8,9 +8,11 @@ import {
   type Change,
   type CommentChange,
   type CommentThread,
+  type DeleteColsChange,
   type DeleteRowsChange,
   type FormatChange,
   type GoogleSheet,
+  type InsertColsChange,
   type InsertRowsChange,
   type NoteChange,
   type Snapshot,
@@ -18,6 +20,10 @@ import {
 
 export type RowOrigin =
   | { kind: "base"; baseRow: number }
+  | { kind: "inserted"; byChangeId: string; offset: number };
+
+export type ColOrigin =
+  | { kind: "base"; baseCol: number }
   | { kind: "inserted"; byChangeId: string; offset: number };
 
 export interface DisplayRow {
@@ -28,7 +34,19 @@ export interface DisplayRow {
   deletedBy: string | null;
   /** Change id if this row is pending insertion. */
   insertedBy: string | null;
-  /** Non-empty values for deleted rows (keyed by 0-based column index). */
+  /** Non-empty values for deleted rows (keyed by base 0-based column index). */
+  deletedValues?: Record<number, CellValue>;
+}
+
+export interface DisplayCol {
+  /** 0-based active virtual column index, or null for a pending deleted column. */
+  virtualCol: number | null;
+  origin: ColOrigin;
+  /** Change id if this column is pending deletion. */
+  deletedBy: string | null;
+  /** Change id if this column is pending insertion. */
+  insertedBy: string | null;
+  /** Non-empty values for deleted columns (keyed by base 0-based row index). */
   deletedValues?: Record<number, CellValue>;
 }
 
@@ -62,10 +80,18 @@ export interface ProjectedGrid {
   activeRows: RowOrigin[];
   /** Rows for rendering in the UI, interleaving pending deleted rows. */
   displayRows: DisplayRow[];
-  /** For each insertRows change id, the base row origin it was inserted before (or null if after all base rows). */
+  /** For each insertRows change id, the base/inserted row origin it was inserted before (or null). */
   insertAnchors: Map<string, { beforeOrigin: RowOrigin | null; count: number }>;
   /** For each deleteRows change id, the exact base rows being deleted. */
   deleteTargets: Map<string, number[]>;
+  /** Active (non-deleted) columns in 0-based virtual order. */
+  activeCols: ColOrigin[];
+  /** Columns for rendering in the UI, interleaving pending deleted columns. */
+  displayCols: DisplayCol[];
+  /** For each insertCols change id, the col origin it was inserted before (or null). */
+  insertColAnchors: Map<string, { beforeOrigin: ColOrigin | null; count: number }>;
+  /** For each deleteCols change id, the exact base columns being deleted. */
+  deleteColTargets: Map<string, number[]>;
   /** Total columns to display (at least the window width). */
   colCount: number;
   startCol: number;
@@ -76,41 +102,58 @@ export function rowOriginKey(origin: RowOrigin): string {
   return origin.kind === "base" ? `b:${origin.baseRow}` : `i:${origin.byChangeId}:${origin.offset}`;
 }
 
-export function baseCellAt(snapshot: Snapshot, baseRow: number, col: number): CellSnapshot | null {
-  return snapshot.cells[formatCell(baseRow, col)] ?? null;
+export function colOriginKey(origin: ColOrigin): string {
+  return origin.kind === "base" ? `b:${origin.baseCol}` : `i:${origin.byChangeId}:${origin.offset}`;
 }
 
-function initialRowCount(snapshot: Snapshot, changes: Change[]): number {
+export function baseCellAt(snapshot: Snapshot, baseRow: number, baseCol: number): CellSnapshot | null {
+  return snapshot.cells[formatCell(baseRow, baseCol)] ?? null;
+}
+
+function initialBounds(snapshot: Snapshot, changes: Change[]): { rowCount: number; colCount: number } {
   let maxRow = Math.max(snapshot.range.endRow, 20);
+  let maxCol = Math.max(snapshot.range.endCol, 12);
   for (const c of changes) {
     if (c.tab !== snapshot.tab) continue;
     if (c.kind === "insertRows") maxRow = Math.max(maxRow, c.atRow + c.count + 5);
     else if (c.kind === "deleteRows") maxRow = Math.max(maxRow, c.startRow + c.count + 5);
-    else if (c.kind === "note" || c.kind === "comment") maxRow = Math.max(maxRow, parseCell(c.cell).row + 2);
-    else if (c.kind === "reply" || c.kind === "resolveComment") {
-      if (c.cell) maxRow = Math.max(maxRow, parseCell(c.cell).row + 2);
-    } else maxRow = Math.max(maxRow, parseA1Range(c.range).endRow + 2);
+    else if (c.kind === "insertCols") maxCol = Math.max(maxCol, c.atColIndex + c.count + 5);
+    else if (c.kind === "deleteCols") maxCol = Math.max(maxCol, c.startColIndex + c.count + 5);
+    else if (c.kind === "note" || c.kind === "comment") {
+      const p = parseCell(c.cell);
+      maxRow = Math.max(maxRow, p.row + 2);
+      maxCol = Math.max(maxCol, p.col + 2);
+    } else if (c.kind === "reply" || c.kind === "resolveComment") {
+      if (c.cell) {
+        const p = parseCell(c.cell);
+        maxRow = Math.max(maxRow, p.row + 2);
+        maxCol = Math.max(maxCol, p.col + 2);
+      }
+    } else {
+      const r = parseA1Range(c.range);
+      maxRow = Math.max(maxRow, r.endRow + 2);
+      maxCol = Math.max(maxCol, r.endCol + 2);
+    }
   }
-  return maxRow;
+  return { rowCount: maxRow, colCount: maxCol };
 }
 
 /**
- * Projects base rows through all pending insertRows and deleteRows on the active tab.
- * Returns both the active virtual rows (for A1 addressing) and interleaved display rows (showing deleted rows).
+ * Projects base rows and columns through all pending insert/delete row & column changes on the active tab.
  */
 export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGrid {
-  const baseCount = initialRowCount(snapshot, changes);
-  const activeRows: RowOrigin[] = [];
-  for (let r = 0; r < baseCount; r++) activeRows.push({ kind: "base", baseRow: r });
+  const { rowCount: baseRowCount, colCount: baseColCount } = initialBounds(snapshot, changes);
 
-  // Display list starts identical to activeRows, and deleted rows stay in place marked deletedBy.
+  const activeRows: RowOrigin[] = [];
+  for (let r = 0; r < baseRowCount; r++) activeRows.push({ kind: "base", baseRow: r });
+
   interface WorkDisplayRow {
     origin: RowOrigin;
     deletedBy: string | null;
     insertedBy: string | null;
     deletedValues?: Record<number, CellValue>;
   }
-  const workDisplay: WorkDisplayRow[] = activeRows.map((origin) => ({
+  const workDisplayRows: WorkDisplayRow[] = activeRows.map((origin) => ({
     origin,
     deletedBy: null,
     insertedBy: null,
@@ -119,14 +162,42 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
   const insertAnchors = new Map<string, { beforeOrigin: RowOrigin | null; count: number }>();
   const deleteTargets = new Map<string, number[]>();
 
-  const findDisplayIndexForActive = (activeIdx: number): number => {
+  const findDisplayRowIdx = (activeIdx: number): number => {
     let seen = 0;
-    for (let i = 0; i < workDisplay.length; i++) {
-      if (workDisplay[i]!.deletedBy !== null) continue;
+    for (let i = 0; i < workDisplayRows.length; i++) {
+      if (workDisplayRows[i]!.deletedBy !== null) continue;
       if (seen === activeIdx) return i;
       seen++;
     }
-    return workDisplay.length;
+    return workDisplayRows.length;
+  };
+
+  const activeCols: ColOrigin[] = [];
+  for (let c = 0; c < baseColCount; c++) activeCols.push({ kind: "base", baseCol: c });
+
+  interface WorkDisplayCol {
+    origin: ColOrigin;
+    deletedBy: string | null;
+    insertedBy: string | null;
+    deletedValues?: Record<number, CellValue>;
+  }
+  const workDisplayCols: WorkDisplayCol[] = activeCols.map((origin) => ({
+    origin,
+    deletedBy: null,
+    insertedBy: null,
+  }));
+
+  const insertColAnchors = new Map<string, { beforeOrigin: ColOrigin | null; count: number }>();
+  const deleteColTargets = new Map<string, number[]>();
+
+  const findDisplayColIdx = (activeIdx: number): number => {
+    let seen = 0;
+    for (let i = 0; i < workDisplayCols.length; i++) {
+      if (workDisplayCols[i]!.deletedBy !== null) continue;
+      if (seen === activeIdx) return i;
+      seen++;
+    }
+    return workDisplayCols.length;
   };
 
   for (const c of changes) {
@@ -138,8 +209,8 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
       const inserted: RowOrigin[] = [];
       for (let k = 0; k < c.count; k++) inserted.push({ kind: "inserted", byChangeId: c.id, offset: k });
       activeRows.splice(idx, 0, ...inserted);
-      const dispIdx = findDisplayIndexForActive(idx);
-      workDisplay.splice(
+      const dispIdx = findDisplayRowIdx(idx);
+      workDisplayRows.splice(
         dispIdx,
         0,
         ...inserted.map((origin) => ({ origin, deletedBy: null, insertedBy: c.id })),
@@ -152,15 +223,14 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
         if (r.kind === "base") baseRows.push(r.baseRow);
       }
       deleteTargets.set(c.id, baseRows);
-      // Mark the corresponding active display rows as deletedBy.
       let seen = 0;
       let marked = 0;
-      for (let i = 0; i < workDisplay.length && marked < c.count; i++) {
-        if (workDisplay[i]!.deletedBy !== null) continue;
+      for (let i = 0; i < workDisplayRows.length && marked < c.count; i++) {
+        if (workDisplayRows[i]!.deletedBy !== null) continue;
         if (seen >= idx) {
-          workDisplay[i]!.deletedBy = c.id;
+          workDisplayRows[i]!.deletedBy = c.id;
           const rowVals: Record<number, CellValue> = {};
-          const origin = workDisplay[i]!.origin;
+          const origin = workDisplayRows[i]!.origin;
           if (origin.kind === "base") {
             for (const [addr, cell] of Object.entries(snapshot.cells)) {
               const coord = parseCell(addr);
@@ -169,7 +239,49 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
               }
             }
           }
-          workDisplay[i]!.deletedValues = rowVals;
+          workDisplayRows[i]!.deletedValues = rowVals;
+          marked++;
+        }
+        seen++;
+      }
+    } else if (c.kind === "insertCols") {
+      const idx = Math.max(0, Math.min(c.atColIndex, activeCols.length));
+      const beforeOrigin = idx < activeCols.length ? activeCols[idx]! : null;
+      insertColAnchors.set(c.id, { beforeOrigin, count: c.count });
+      const inserted: ColOrigin[] = [];
+      for (let k = 0; k < c.count; k++) inserted.push({ kind: "inserted", byChangeId: c.id, offset: k });
+      activeCols.splice(idx, 0, ...inserted);
+      const dispIdx = findDisplayColIdx(idx);
+      workDisplayCols.splice(
+        dispIdx,
+        0,
+        ...inserted.map((origin) => ({ origin, deletedBy: null, insertedBy: c.id })),
+      );
+    } else if (c.kind === "deleteCols") {
+      const idx = c.startColIndex;
+      const removed = activeCols.splice(idx, c.count);
+      const baseCols: number[] = [];
+      for (const col of removed) {
+        if (col.kind === "base") baseCols.push(col.baseCol);
+      }
+      deleteColTargets.set(c.id, baseCols);
+      let seen = 0;
+      let marked = 0;
+      for (let i = 0; i < workDisplayCols.length && marked < c.count; i++) {
+        if (workDisplayCols[i]!.deletedBy !== null) continue;
+        if (seen >= idx) {
+          workDisplayCols[i]!.deletedBy = c.id;
+          const colVals: Record<number, CellValue> = {};
+          const origin = workDisplayCols[i]!.origin;
+          if (origin.kind === "base") {
+            for (const [addr, cell] of Object.entries(snapshot.cells)) {
+              const coord = parseCell(addr);
+              if (coord.col === origin.baseCol && cell.input.kind !== "empty") {
+                colVals[coord.row] = cell.input;
+              }
+            }
+          }
+          workDisplayCols[i]!.deletedValues = colVals;
           marked++;
         }
         seen++;
@@ -177,13 +289,22 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
     }
   }
 
-  let activeCounter = 0;
-  const displayRows: DisplayRow[] = workDisplay.map((row) => ({
-    virtualRow: row.deletedBy === null ? activeCounter++ : null,
+  let activeRowCounter = 0;
+  const displayRows: DisplayRow[] = workDisplayRows.map((row) => ({
+    virtualRow: row.deletedBy === null ? activeRowCounter++ : null,
     origin: row.origin,
     deletedBy: row.deletedBy,
     insertedBy: row.insertedBy,
     deletedValues: row.deletedValues,
+  }));
+
+  let activeColCounter = 0;
+  const displayCols: DisplayCol[] = workDisplayCols.map((col) => ({
+    virtualCol: col.deletedBy === null ? activeColCounter++ : null,
+    origin: col.origin,
+    deletedBy: col.deletedBy,
+    insertedBy: col.insertedBy,
+    deletedValues: col.deletedValues,
   }));
 
   const colCount = Math.max(snapshot.range.endCol - snapshot.range.startCol, 8);
@@ -192,6 +313,10 @@ export function projectGrid(snapshot: Snapshot, changes: Change[]): ProjectedGri
     displayRows,
     insertAnchors,
     deleteTargets,
+    activeCols,
+    displayCols,
+    insertColAnchors,
+    deleteColTargets,
     colCount,
     startCol: snapshot.range.startCol,
     startRow: snapshot.range.startRow,
@@ -204,10 +329,15 @@ export function cellOverlayAt(
   grid: ProjectedGrid,
   changes: Change[],
   virtualRow: number,
-  col: number,
+  virtualCol: number,
 ): CellOverlay {
-  const origin = grid.activeRows[virtualRow];
-  const base = origin && origin.kind === "base" ? baseCellAt(snapshot, origin.baseRow, col) : null;
+  const rowOrigin = grid.activeRows[virtualRow];
+  const colOrigin = grid.activeCols[virtualCol];
+  const base =
+    rowOrigin?.kind === "base" && colOrigin?.kind === "base"
+      ? baseCellAt(snapshot, rowOrigin.baseRow, colOrigin.baseCol)
+      : null;
+
   let value: CellValue = base?.input ?? EMPTY_VALUE;
   let formatted = base?.formatted ?? "";
   let note: string | null = base?.note ?? null;
@@ -218,26 +348,27 @@ export function cellOverlayAt(
   let formatChange: FormatChange | null = null;
   let commentChange: CommentChange | null = null;
 
-  const baseAddr = origin && origin.kind === "base" ? formatCell(origin.baseRow, col) : null;
+  const baseAddr =
+    rowOrigin?.kind === "base" && colOrigin?.kind === "base" ? formatCell(rowOrigin.baseRow, colOrigin.baseCol) : null;
   const comments = baseAddr
     ? (snapshot.comments ?? []).filter((t) => t.status === "OPEN" && t.cell === baseAddr)
     : [];
 
-  const addr = formatCell(virtualRow, col);
+  const addr = formatCell(virtualRow, virtualCol);
   for (const c of changes) {
     if (c.tab !== snapshot.tab) continue;
     if (c.kind === "set") {
       const rect = parseA1Range(c.range);
-      if (virtualRow >= rect.startRow && virtualRow < rect.endRow && col >= rect.startCol && col < rect.endCol) {
+      if (virtualRow >= rect.startRow && virtualRow < rect.endRow && virtualCol >= rect.startCol && virtualCol < rect.endCol) {
         if (!valueChange) beforeValue = value;
-        const next = c.values[virtualRow - rect.startRow]?.[col - rect.startCol] ?? EMPTY_VALUE;
+        const next = c.values[virtualRow - rect.startRow]?.[virtualCol - rect.startCol] ?? EMPTY_VALUE;
         value = next;
         formatted = formatCellValue(next);
         valueChange = c;
       }
     } else if (c.kind === "clear") {
       const rect = parseA1Range(c.range);
-      if (virtualRow >= rect.startRow && virtualRow < rect.endRow && col >= rect.startCol && col < rect.endCol) {
+      if (virtualRow >= rect.startRow && virtualRow < rect.endRow && virtualCol >= rect.startCol && virtualCol < rect.endCol) {
         if (!valueChange) beforeValue = value;
         value = EMPTY_VALUE;
         formatted = "";
@@ -252,7 +383,7 @@ export function cellOverlayAt(
       if (c.cell === addr) commentChange = c;
     } else if (c.kind === "format") {
       const rect = parseA1Range(c.range);
-      if (virtualRow >= rect.startRow && virtualRow < rect.endRow && col >= rect.startCol && col < rect.endCol) {
+      if (virtualRow >= rect.startRow && virtualRow < rect.endRow && virtualCol >= rect.startCol && virtualCol < rect.endCol) {
         format = mergeFormat(format, c.format);
         formatChange = c;
       }
@@ -292,6 +423,14 @@ export function changeTouchedAddresses(change: Change, sheet: GoogleSheet): stri
       const startCol = sheet.snapshot?.range.startCol ?? 0;
       return [formatCell(Math.max(0, change.startRow - 1), startCol)];
     }
+    case "insertCols": {
+      const startRow = sheet.snapshot?.range.startRow ?? 0;
+      return [formatCell(startRow, change.atColIndex)];
+    }
+    case "deleteCols": {
+      const startRow = sheet.snapshot?.range.startRow ?? 0;
+      return [formatCell(startRow, Math.max(0, change.startColIndex))];
+    }
   }
 }
 
@@ -319,21 +458,28 @@ export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, chang
       maxRow = Math.max(maxRow, c.atRow + c.count - 1);
     } else if (c.kind === "deleteRows") {
       maxRow = Math.max(maxRow, c.startRow + c.count - 1);
+    } else if (c.kind === "insertCols") {
+      maxCol = Math.max(maxCol, c.atColIndex + c.count);
+    } else if (c.kind === "deleteCols") {
+      maxCol = Math.max(maxCol, c.startColIndex + c.count);
     }
   }
 
-  // Show a comfortable margin of blank rows/columns beyond data, capped to window bounds (plus any inserted rows).
-  const insertedTotal = changes
+  const insertedRows = changes
     .filter((c): c is InsertRowsChange => c.tab === snapshot.tab && c.kind === "insertRows")
     .reduce((sum, c) => sum + c.count, 0);
-  const endRow = Math.min(Math.max(maxRow + 6, snapshot.range.startRow + 15), Math.max(snapshot.range.endRow + insertedTotal, maxRow + 2));
-  const endCol = Math.min(Math.max(maxCol + 4, snapshot.range.startCol + 8), Math.max(snapshot.range.endCol, maxCol + 1));
+  const insertedCols = changes
+    .filter((c): c is InsertColsChange => c.tab === snapshot.tab && c.kind === "insertCols")
+    .reduce((sum, c) => sum + c.count, 0);
+
+  const endRow = Math.min(Math.max(maxRow + 6, snapshot.range.startRow + 15), Math.max(snapshot.range.endRow + insertedRows, maxRow + 2));
+  const endCol = Math.min(Math.max(maxCol + 4, snapshot.range.startCol + 8), Math.max(snapshot.range.endCol + insertedCols, maxCol + 2));
 
   return {
     startRow: snapshot.range.startRow,
     endRow: Math.min(endRow, grid.activeRows.length),
     startCol: snapshot.range.startCol,
-    endCol,
+    endCol: Math.min(endCol, grid.activeCols.length),
   };
 }
 
@@ -365,6 +511,14 @@ export function changeSummary(change: Change): string {
       return `Insert ${change.count === 1 ? "1 row" : `${change.count} rows`} at row ${change.atRow}`;
     case "deleteRows":
       return `Delete ${change.count === 1 ? `row ${change.startRow}` : `rows ${change.startRow}–${change.startRow + change.count - 1}`}`;
+    case "insertCols":
+      return `Insert ${change.count === 1 ? "1 column" : `${change.count} columns`} at column ${change.atCol}`;
+    case "deleteCols":
+      return `Delete ${
+        change.count === 1
+          ? `column ${change.startCol}`
+          : `columns ${change.startCol}–${indexToCol(change.startColIndex + change.count - 1)}`
+      }`;
     case "comment":
       return `Comment on ${change.cell}`;
     case "reply":
@@ -376,4 +530,8 @@ export function changeSummary(change: Change): string {
 
 export function isRowChange(change: Change): change is InsertRowsChange | DeleteRowsChange {
   return change.kind === "insertRows" || change.kind === "deleteRows";
+}
+
+export function isColChange(change: Change): change is InsertColsChange | DeleteColsChange {
+  return change.kind === "insertCols" || change.kind === "deleteCols";
 }

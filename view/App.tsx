@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AppDocumentState } from "../mirador/api.ts";
-import { formatCell, parseA1Range } from "../shared/a1.ts";
-import { parseUserInput, type Change, type GoogleSheet } from "../shared/document.ts";
-import { changeTouchedAddresses, projectGrid } from "../shared/grid.ts";
+import { formatCell, parseA1Range, rectCells } from "../shared/a1.ts";
+import { formatCellValue, parseUserInput, type Change, type GoogleSheet } from "../shared/document.ts";
+import { cellOverlayAt, changeTouchedAddresses, projectGrid } from "../shared/grid.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import { Grid } from "./Grid.tsx";
 import { Sidebar } from "./Sidebar.tsx";
@@ -307,8 +307,11 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                     : parsed.value;
               window.mirador.apply({ op: "set", cell: addr, value: val });
             }}
-            onFormatCell={(addr, patch) => {
-              window.mirador.apply({ op: "format", range: addr, ...patch });
+            onClearRange={(range) => {
+              window.mirador.apply({ op: "clear", range });
+            }}
+            onFormatRange={(range, patch) => {
+              window.mirador.apply({ op: "format", range, ...patch });
             }}
             onNoteCell={(addr, note) => {
               window.mirador.apply({ op: "note", cell: addr, note });
@@ -316,11 +319,32 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             onCommentCell={(addr, content) => {
               window.mirador.apply({ op: "comment", cell: addr, content });
             }}
+            onAskAgent={async (range, question) => {
+              const snap = doc.snapshot!;
+              const rect = parseA1Range(range);
+              const cellSummaries = rectCells(rect).map(({ row, col, address }) => {
+                const ov = cellOverlayAt(snap, grid, doc.changes, row, col);
+                if (ov.value.kind === "empty") return `${address}: (empty)`;
+                if (ov.value.kind === "formula") {
+                  return `${address}: ${JSON.stringify(ov.formatted)} [formula: ${ov.value.formula}]`;
+                }
+                return `${address}: ${JSON.stringify(ov.formatted || formatCellValue(ov.value))}`;
+              });
+              const where = doc.localFile ? `local workbook “${snap.title}”` : `Google Sheet “${snap.title}”`;
+              const text = `In ${where} (tab “${snap.tab}”), regarding ${range}:\n${cellSummaries.join("\n")}\n\n${question}`;
+              await window.mirador.prompt(text);
+            }}
             onInsertRow={(atRow) => {
               window.mirador.apply({ op: "insertRows", atRow, count: 1 });
             }}
             onDeleteRow={(startRow) => {
               window.mirador.apply({ op: "deleteRows", startRow, count: 1 });
+            }}
+            onInsertCol={(atCol) => {
+              window.mirador.apply({ op: "insertCols", atCol, count: 1 });
+            }}
+            onDeleteCol={(startCol) => {
+              window.mirador.apply({ op: "deleteCols", startCol, count: 1 });
             }}
           />
           <Sidebar

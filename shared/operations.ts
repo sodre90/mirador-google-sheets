@@ -1,12 +1,15 @@
 import type { AppAuthor } from "../mirador/api.ts";
 import {
+  colToIndex,
   formatCell,
   formatRect,
+  indexToCol,
   parseA1Range,
   parseCell,
   rectCells,
   rectCols,
   rectRows,
+  shiftRectCols,
   shiftRectRows,
   type GridRect,
 } from "./a1.ts";
@@ -25,9 +28,11 @@ import {
   type ChangeAuthor,
   type ClearChange,
   type CommentChange,
+  type DeleteColsChange,
   type DeleteRowsChange,
   type FormatChange,
   type GoogleSheet,
+  type InsertColsChange,
   type InsertRowsChange,
   type NoteChange,
   type NumberFormat,
@@ -36,7 +41,7 @@ import {
   type SetChange,
   type Snapshot,
 } from "./document.ts";
-import { baseCellAt, cellOverlayAt, changeSummary, changeTouchedAddresses, projectGrid, rowOriginKey } from "./grid.ts";
+import { baseCellAt, cellOverlayAt, changeSummary, changeTouchedAddresses, colOriginKey, projectGrid, rowOriginKey } from "./grid.ts";
 
 export function parseDocument(text: string): GoogleSheet {
   const trimmed = text.trim();
@@ -197,6 +202,113 @@ function reanchorAfterDelete(changes: Change[], tab: string, startRow0: number, 
   });
 }
 
+function cellChangeColSpan(change: Change): { startCol: number; endCol: number } | null {
+  switch (change.kind) {
+    case "set":
+    case "clear":
+    case "format": {
+      const r = parseA1Range(change.range);
+      return { startCol: r.startCol, endCol: r.endCol };
+    }
+    case "note":
+    case "comment": {
+      const p = parseCell(change.cell);
+      return { startCol: p.col, endCol: p.col + 1 };
+    }
+    default:
+      return null;
+  }
+}
+
+function shiftCellChangeCols(change: Change, delta: number): Change {
+  if (delta === 0) return change;
+  switch (change.kind) {
+    case "set": {
+      const nextRect = shiftRectCols(parseA1Range(change.range), delta);
+      const nextBefore: Record<string, CellValue> = {};
+      for (const [addr, val] of Object.entries(change.before)) {
+        const p = parseCell(addr);
+        nextBefore[formatCell(p.row, p.col + delta)] = val;
+      }
+      return { ...change, range: formatRect(nextRect), before: nextBefore };
+    }
+    case "clear": {
+      const nextRect = shiftRectCols(parseA1Range(change.range), delta);
+      const nextBefore: Record<string, CellValue> = {};
+      for (const [addr, val] of Object.entries(change.before)) {
+        const p = parseCell(addr);
+        nextBefore[formatCell(p.row, p.col + delta)] = val;
+      }
+      return { ...change, range: formatRect(nextRect), before: nextBefore };
+    }
+    case "format": {
+      const nextRect = shiftRectCols(parseA1Range(change.range), delta);
+      const nextBefore: Record<string, CellFormat> = {};
+      for (const [addr, fmt] of Object.entries(change.before)) {
+        const p = parseCell(addr);
+        nextBefore[formatCell(p.row, p.col + delta)] = fmt;
+      }
+      return { ...change, range: formatRect(nextRect), before: nextBefore };
+    }
+    case "note":
+    case "comment": {
+      const p = parseCell(change.cell);
+      return { ...change, cell: formatCell(p.row, p.col + delta) };
+    }
+    default:
+      return change;
+  }
+}
+
+function reanchorAfterInsertCols(changes: Change[], tab: string, atCol0: number, count: number): Change[] {
+  return changes.map((c) => {
+    if (c.tab !== tab) return c;
+    const span = cellChangeColSpan(c);
+    if (!span) return c;
+    if (span.startCol >= atCol0) return shiftCellChangeCols(c, count);
+    if (span.endCol > atCol0) {
+      throw new Error(`Cannot insert columns at ${indexToCol(atCol0)} because pending change ${c.id} spans across it. Drop ${c.id} first.`);
+    }
+    return c;
+  });
+}
+
+function reanchorAfterDeleteCols(changes: Change[], tab: string, startCol0: number, count: number): Change[] {
+  const endCol0 = startCol0 + count;
+  return changes.map((c) => {
+    if (c.tab !== tab) return c;
+    const span = cellChangeColSpan(c);
+    if (!span) return c;
+    if (span.startCol >= endCol0) return shiftCellChangeCols(c, -count);
+    if (span.endCol > startCol0) {
+      throw new Error(`Cannot delete column ${indexToCol(startCol0)} because pending change ${c.id} touches it. Drop ${c.id} first.`);
+    }
+    return c;
+  });
+}
+
+function collectColValues(snapshot: Snapshot, baseCol: number): Record<string, CellValue> {
+  const out: Record<string, CellValue> = {};
+  for (const [addr, cell] of Object.entries(snapshot.cells)) {
+    const p = parseCell(addr);
+    if (p.col === baseCol && cell.input.kind !== "empty") {
+      out[addr] = cell.input;
+    }
+  }
+  return out;
+}
+
+function parseColSpec(raw: unknown, fieldName: string): { col: string; index: number } {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
+    return { col: indexToCol(raw - 1), index: raw - 1 };
+  }
+  if (typeof raw === "string" && /^[A-Za-z]{1,3}$/.test(raw.trim())) {
+    const upper = raw.trim().toUpperCase();
+    return { col: upper, index: colToIndex(upper) };
+  }
+  throw new Error(`${fieldName} must be a column letter like "B" or a 1-based positive integer.`);
+}
+
 function collectRowValues(snapshot: Snapshot, baseRow: number): Record<string, CellValue> {
   const out: Record<string, CellValue> = {};
   for (const [addr, cell] of Object.entries(snapshot.cells)) {
@@ -218,13 +330,18 @@ function dropChangeWithReanchor(doc: GoogleSheet, id: string): GoogleSheet {
   const target = doc.changes[idx]!;
   const snapshot = doc.snapshot;
 
-  if (!snapshot || (target.kind !== "insertRows" && target.kind !== "deleteRows")) {
+  const isDimChange =
+    target.kind === "insertRows" ||
+    target.kind === "deleteRows" ||
+    target.kind === "insertCols" ||
+    target.kind === "deleteCols";
+  if (!snapshot || !isDimChange) {
     return { ...doc, changes: doc.changes.filter((c) => c.id !== id) };
   }
 
   const beforeGrid = projectGrid(snapshot, doc.changes);
 
-  // Also adjust any row ops that came AFTER `target` on the same tab.
+  // Also adjust any dimension ops that came AFTER `target` on the same tab.
   const withoutTarget: Change[] = [];
   for (let i = 0; i < doc.changes.length; i++) {
     if (i === idx) continue;
@@ -256,12 +373,73 @@ function dropChangeWithReanchor(doc: GoogleSheet, id: string): GoogleSheet {
           withoutTarget.push({ ...c, startRow: c.startRow + target.count });
           continue;
         }
+      } else if (target.kind === "insertCols") {
+        const insStart = target.atColIndex;
+        const insEnd = target.atColIndex + target.count;
+        if (c.kind === "insertCols" && c.atColIndex >= insEnd) {
+          const nextIdx = c.atColIndex - target.count;
+          withoutTarget.push({ ...c, atColIndex: nextIdx, atCol: indexToCol(nextIdx) });
+          continue;
+        }
+        if (c.kind === "insertCols" && c.atColIndex > insStart) {
+          throw new Error(`Drop ${c.id} (inside inserted columns) before dropping ${target.id}.`);
+        }
+        if (c.kind === "deleteCols" && c.startColIndex >= insEnd) {
+          const nextIdx = c.startColIndex - target.count;
+          withoutTarget.push({ ...c, startColIndex: nextIdx, startCol: indexToCol(nextIdx) });
+          continue;
+        }
+        if (c.kind === "deleteCols" && c.startColIndex + c.count > insStart) {
+          throw new Error(`Drop ${c.id} before dropping ${target.id}.`);
+        }
+      } else if (target.kind === "deleteCols") {
+        if (c.kind === "insertCols" && c.atColIndex > target.startColIndex) {
+          const nextIdx = c.atColIndex + target.count;
+          withoutTarget.push({ ...c, atColIndex: nextIdx, atCol: indexToCol(nextIdx) });
+          continue;
+        }
+        if (c.kind === "deleteCols" && c.startColIndex >= target.startColIndex) {
+          const nextIdx = c.startColIndex + target.count;
+          withoutTarget.push({ ...c, startColIndex: nextIdx, startCol: indexToCol(nextIdx) });
+          continue;
+        }
       }
     }
     withoutTarget.push(c);
   }
 
   const afterGrid = projectGrid(snapshot, withoutTarget);
+
+  if (target.kind === "insertCols" || target.kind === "deleteCols") {
+    const newColByOrigin = new Map<string, number>();
+    afterGrid.activeCols.forEach((origin, col) => newColByOrigin.set(colOriginKey(origin), col));
+
+    const remapped = withoutTarget.map((c) => {
+      if (c.tab !== target.tab) return c;
+      const span = cellChangeColSpan(c);
+      if (!span) return c;
+      const deltas = new Set<number>();
+      for (let col = span.startCol; col < span.endCol; col++) {
+        const origin = beforeGrid.activeCols[col];
+        if (!origin) continue;
+        if (target.kind === "insertCols" && origin.kind === "inserted" && origin.byChangeId === target.id) {
+          throw new Error(`Drop pending change ${c.id} inside the inserted columns before dropping ${target.id}.`);
+        }
+        const nextCol = newColByOrigin.get(colOriginKey(origin));
+        if (nextCol === undefined) {
+          throw new Error(`Cannot remap pending change ${c.id} after dropping ${target.id}; drop ${c.id} first.`);
+        }
+        deltas.add(nextCol - col);
+      }
+      if (deltas.size > 1) {
+        throw new Error(`Pending change ${c.id} spans across ${target.id}; drop ${c.id} first.`);
+      }
+      const delta = [...deltas][0] ?? 0;
+      return shiftCellChangeCols(c, delta);
+    });
+    return { ...doc, changes: remapped };
+  }
+
   const newRowByOrigin = new Map<string, number>();
   afterGrid.activeRows.forEach((origin, row) => newRowByOrigin.set(rowOriginKey(origin), row));
 
@@ -471,9 +649,13 @@ export function applyOperation(
         for (let c = rect.startCol; c < rect.endCol; c++) {
           const addr = formatCell(r, c);
           const overlay = cellOverlayAt(snapshot, grid, document.changes, r, c);
-          const origin = grid.activeRows[r];
+          const rowOrigin = grid.activeRows[r];
+          const colOrigin = grid.activeCols[c];
           // Store the base snapshot's cell value so Send can verify against Google Sheets.
-          const baseVal = origin?.kind === "base" ? (baseCellAt(snapshot, origin.baseRow, c)?.input ?? EMPTY_VALUE) : EMPTY_VALUE;
+          const baseVal =
+            rowOrigin?.kind === "base" && colOrigin?.kind === "base"
+              ? (baseCellAt(snapshot, rowOrigin.baseRow, colOrigin.baseCol)?.input ?? EMPTY_VALUE)
+              : EMPTY_VALUE;
           before[addr] = baseVal;
           const nextVal = values[r - rect.startRow]![c - rect.startCol]!;
           if (!cellValuesEqual(overlay.value, nextVal)) changed = true;
@@ -538,8 +720,12 @@ export function applyOperation(
       for (const { row, col, address } of rectCells(rect)) {
         const overlay = cellOverlayAt(snapshot, grid, document.changes, row, col);
         if (overlay.value.kind !== "empty") anyNonEmpty = true;
-        const origin = grid.activeRows[row];
-        before[address] = origin?.kind === "base" ? (baseCellAt(snapshot, origin.baseRow, col)?.input ?? EMPTY_VALUE) : EMPTY_VALUE;
+        const rowOrigin = grid.activeRows[row];
+        const colOrigin = grid.activeCols[col];
+        before[address] =
+          rowOrigin?.kind === "base" && colOrigin?.kind === "base"
+            ? (baseCellAt(snapshot, rowOrigin.baseRow, colOrigin.baseCol)?.input ?? EMPTY_VALUE)
+            : EMPTY_VALUE;
       }
       if (!anyNonEmpty) {
         return { document, inverse, summary: `${canonicalRange} is already empty`, touched: [canonicalRange] };
@@ -570,8 +756,12 @@ export function applyOperation(
       if ((overlay.note ?? null) === noteText) {
         return { document, inverse, summary: `No note change on ${cell}`, touched: [cell] };
       }
-      const origin = grid.activeRows[coord.row];
-      const baseNote = origin?.kind === "base" ? (baseCellAt(snapshot, origin.baseRow, coord.col)?.note ?? null) : null;
+      const rowOrigin = grid.activeRows[coord.row];
+      const colOrigin = grid.activeCols[coord.col];
+      const baseNote =
+        rowOrigin?.kind === "base" && colOrigin?.kind === "base"
+          ? (baseCellAt(snapshot, rowOrigin.baseRow, colOrigin.baseCol)?.note ?? null)
+          : null;
       const who = asChangeAuthor(author);
       const [id, nextId] = nextChangeId(document);
       const change: NoteChange = {
@@ -621,8 +811,12 @@ export function applyOperation(
       let anyDiff = false;
       for (const { row, col, address } of rectCells(rect)) {
         const overlay = cellOverlayAt(snapshot, grid, document.changes, row, col);
-        const origin = grid.activeRows[row];
-        const baseFmt = origin?.kind === "base" ? (baseCellAt(snapshot, origin.baseRow, col)?.format ?? {}) : {};
+        const rowOrigin = grid.activeRows[row];
+        const colOrigin = grid.activeCols[col];
+        const baseFmt =
+          rowOrigin?.kind === "base" && colOrigin?.kind === "base"
+            ? (baseCellAt(snapshot, rowOrigin.baseRow, colOrigin.baseCol)?.format ?? {})
+            : {};
         const snapFmt: CellFormat = {};
         if (patch.bold !== undefined) {
           snapFmt.bold = Boolean(baseFmt.bold);
@@ -736,6 +930,84 @@ export function applyOperation(
         approved: who === "you",
         tab: snapshot.tab,
         startRow,
+        count,
+        before,
+      };
+      const next: GoogleSheet = { ...document, changes: [...reanchored, change], nextId };
+      return { document: next, inverse, summary: changeSummary(change), touched: changeTouchedAddresses(change, next) };
+    }
+
+    case "insertCols": {
+      const snapshot = requireSnapshot(document);
+      const { col: atCol, index: atColIndex } = parseColSpec(op.atCol, "insertCols.atCol");
+      const count = op.count === undefined ? 1 : op.count;
+      if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 100) {
+        throw new Error("insertCols.count must be an integer between 1 and 100.");
+      }
+
+      const reanchored = reanchorAfterInsertCols(document.changes, snapshot.tab, atColIndex, count);
+      const grid = projectGrid(snapshot, document.changes);
+      const anchorOrigin = grid.activeCols[atColIndex] ?? grid.activeCols[atColIndex - 1] ?? null;
+      let anchorCol: number | null = null;
+      let anchorBefore: Record<string, CellValue> = {};
+      if (anchorOrigin?.kind === "base") {
+        const vals = collectColValues(snapshot, anchorOrigin.baseCol);
+        if (Object.keys(vals).length > 0) {
+          anchorCol = anchorOrigin.baseCol;
+          anchorBefore = vals;
+        }
+      }
+
+      const who = asChangeAuthor(author);
+      const [id, nextId] = nextChangeId(document);
+      const change: InsertColsChange = {
+        id,
+        kind: "insertCols",
+        author: who,
+        approved: who === "you",
+        tab: snapshot.tab,
+        atCol,
+        atColIndex,
+        count,
+        anchorCol,
+        anchorBefore,
+      };
+      const next: GoogleSheet = { ...document, changes: [...reanchored, change], nextId };
+      return { document: next, inverse, summary: changeSummary(change), touched: changeTouchedAddresses(change, next) };
+    }
+
+    case "deleteCols": {
+      const snapshot = requireSnapshot(document);
+      const { col: startCol, index: startColIndex } = parseColSpec(op.startCol, "deleteCols.startCol");
+      const count = op.count === undefined ? 1 : op.count;
+      if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 100) {
+        throw new Error("deleteCols.count must be an integer between 1 and 100.");
+      }
+
+      const grid = projectGrid(snapshot, document.changes);
+      const before: Record<string, CellValue> = {};
+      for (let col = startColIndex; col < startColIndex + count; col++) {
+        const origin = grid.activeCols[col];
+        if (!origin) throw new Error(`Column ${indexToCol(col)} is outside the sheet.`);
+        if (origin.kind === "inserted") {
+          throw new Error(
+            `Column ${indexToCol(col)} comes from pending change ${origin.byChangeId}: drop ${origin.byChangeId} instead of deleting it.`,
+          );
+        }
+        Object.assign(before, collectColValues(snapshot, origin.baseCol));
+      }
+
+      const reanchored = reanchorAfterDeleteCols(document.changes, snapshot.tab, startColIndex, count);
+      const who = asChangeAuthor(author);
+      const [id, nextId] = nextChangeId(document);
+      const change: DeleteColsChange = {
+        id,
+        kind: "deleteCols",
+        author: who,
+        approved: who === "you",
+        tab: snapshot.tab,
+        startCol,
+        startColIndex,
         count,
         before,
       };
@@ -862,7 +1134,7 @@ export function applyOperation(
 
     default:
       throw new Error(
-        `Unknown operation "${op.op}". Supported ops: link, window, set, clear, note, format, insertRows, deleteRows, comment, reply, resolveComment, drop, approve, approveAll.`,
+        `Unknown operation "${op.op}". Supported ops: link, window, set, clear, note, format, insertRows, deleteRows, insertCols, deleteCols, comment, reply, resolveComment, drop, approve, approveAll.`,
       );
   }
 }

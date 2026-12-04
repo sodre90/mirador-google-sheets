@@ -142,8 +142,8 @@ export async function readXlsxSnapshot(absPath: string, window: SheetWindow, pul
 }
 
 interface BatchRequest {
-  insertDimension?: { range: { startIndex: number; endIndex: number } };
-  deleteDimension?: { range: { startIndex: number; endIndex: number } };
+  insertDimension?: { range: { dimension?: "ROWS" | "COLUMNS"; startIndex: number; endIndex: number } };
+  deleteDimension?: { range: { dimension?: "ROWS" | "COLUMNS"; startIndex: number; endIndex: number } };
   updateCells?: {
     start: { rowIndex: number; columnIndex: number };
     rows: Array<{
@@ -192,6 +192,33 @@ function spliceRowsPreservingNotes(ws: ExcelJS.Worksheet, start1: number, delete
   }
 }
 
+/** Shifts columns right (insertCount > 0) or left (deleteCount > 0) across all rows, preserving values, styles, and notes. */
+function spliceColsPreservingNotes(ws: ExcelJS.Worksheet, start1: number, deleteCount: number, insertCount: number) {
+  const maxCol = Math.max(ws.columnCount, start1 + deleteCount);
+  const delta = insertCount - deleteCount;
+
+  ws.eachRow({ includeEmpty: false }, (row) => {
+    const saved: Array<{ col: number; value: ExcelJS.CellValue; style: Partial<ExcelJS.Style>; note?: string }> = [];
+    for (let c = start1; c <= maxCol; c++) {
+      const cell = row.getCell(c);
+      const note = extractNote(cell.note);
+      if (cell.value !== null && cell.value !== undefined || note || cell.font?.bold || cell.font?.italic || cell.numFmt || cell.fill) {
+        saved.push({ col: c, value: cell.value, style: structuredClone(cell.style), note });
+      }
+      cell.value = null;
+      cell.style = {};
+      (cell as unknown as { _comment?: unknown })._comment = undefined;
+    }
+    for (const item of saved) {
+      if (item.col < start1 + deleteCount) continue;
+      const target = row.getCell(item.col + delta);
+      target.value = item.value;
+      target.style = item.style;
+      if (item.note) target.note = item.note;
+    }
+  });
+}
+
 /**
  * Applies the same batchUpdate request array produced by `planPush` / `planUndoSend` directly to a local `.xlsx` file.
  */
@@ -204,11 +231,13 @@ export async function applyBatchToXlsx(absPath: string, tabName: string, request
   for (const raw of requests) {
     const req = raw as BatchRequest;
     if (req.insertDimension) {
-      const { startIndex, endIndex } = req.insertDimension.range;
-      spliceRowsPreservingNotes(ws, startIndex + 1, 0, endIndex - startIndex);
+      const { dimension, startIndex, endIndex } = req.insertDimension.range;
+      if (dimension === "COLUMNS") spliceColsPreservingNotes(ws, startIndex + 1, 0, endIndex - startIndex);
+      else spliceRowsPreservingNotes(ws, startIndex + 1, 0, endIndex - startIndex);
     } else if (req.deleteDimension) {
-      const { startIndex, endIndex } = req.deleteDimension.range;
-      spliceRowsPreservingNotes(ws, startIndex + 1, endIndex - startIndex, 0);
+      const { dimension, startIndex, endIndex } = req.deleteDimension.range;
+      if (dimension === "COLUMNS") spliceColsPreservingNotes(ws, startIndex + 1, endIndex - startIndex, 0);
+      else spliceRowsPreservingNotes(ws, startIndex + 1, endIndex - startIndex, 0);
     } else if (req.updateCells) {
       const { start, rows, fields } = req.updateCells;
       const fieldSet = new Set(fields.split(",").map((f) => f.trim()));

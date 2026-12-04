@@ -52,15 +52,20 @@ export function describeDocument(doc: GoogleSheet): string {
     cols.add(col);
   };
 
-  // Map base snapshot cells to their current active virtual row.
-  const baseToVirtual = new Map<number, number>();
+  // Map base snapshot cells to their current active virtual row and column.
+  const baseToVirtualRow = new Map<number, number>();
   grid.activeRows.forEach((origin, vRow) => {
-    if (origin.kind === "base") baseToVirtual.set(origin.baseRow, vRow);
+    if (origin.kind === "base") baseToVirtualRow.set(origin.baseRow, vRow);
+  });
+  const baseToVirtualCol = new Map<number, number>();
+  grid.activeCols.forEach((origin, vCol) => {
+    if (origin.kind === "base") baseToVirtualCol.set(origin.baseCol, vCol);
   });
   for (const addr of Object.keys(snap.cells)) {
     const p = parseCell(addr);
-    const vRow = baseToVirtual.get(p.row);
-    if (vRow !== undefined) addCoord(vRow, p.col);
+    const vRow = baseToVirtualRow.get(p.row);
+    const vCol = baseToVirtualCol.get(p.col);
+    if (vRow !== undefined && vCol !== undefined) addCoord(vRow, vCol);
   }
   for (const c of doc.changes) {
     if (c.tab !== snap.tab) continue;
@@ -152,6 +157,7 @@ export function describeDocument(doc: GoogleSheet): string {
   }
   lines.push('- { "op": "format", "range": "A1:B1", "bold": true, "italic": false, "numberFormat": { "type": "CURRENCY", "pattern": "$#,##0.00" }, "fill": "#e8f0fe" }');
   lines.push('- { "op": "insertRows", "atRow": 3, "count": 1 } | { "op": "deleteRows", "startRow": 3, "count": 1 }');
+  lines.push('- { "op": "insertCols", "atCol": "B", "count": 1 } | { "op": "deleteCols", "startCol": "B", "count": 1 }');
   lines.push('- { "op": "window", "tab": "Sheet2", "range": "A1:Z100" } (then run task "pull")');
   lines.push('- { "op": "drop", "id": "c1" }');
   lines.push("Only the user can approve changes and send them to Google Sheets.");

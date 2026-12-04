@@ -133,6 +133,29 @@ export interface DeleteRowsChange extends ChangeBase {
   before: Record<string, CellValue>;
 }
 
+export interface InsertColsChange extends ChangeBase {
+  kind: "insertCols";
+  /** Column letter where new columns are inserted before, e.g. "B". */
+  atCol: string;
+  /** 0-based column index matching `atCol`. */
+  atColIndex: number;
+  count: number;
+  /** 0-based base column index snapshotted for conflict checks, or null if empty. */
+  anchorCol: number | null;
+  anchorBefore: Record<string, CellValue>;
+}
+
+export interface DeleteColsChange extends ChangeBase {
+  kind: "deleteCols";
+  /** Inclusive start column letter to delete, e.g. "B". */
+  startCol: string;
+  /** 0-based column index matching `startCol`. */
+  startColIndex: number;
+  count: number;
+  /** Non-empty cells in the deleted columns (keyed by A1 address) for conflict checks and visual display. */
+  before: Record<string, CellValue>;
+}
+
 export interface CommentChange extends ChangeBase {
   kind: "comment";
   cell: string;
@@ -161,6 +184,8 @@ export type Change =
   | FormatChange
   | InsertRowsChange
   | DeleteRowsChange
+  | InsertColsChange
+  | DeleteColsChange
   | CommentChange
   | ReplyChange
   | ResolveCommentChange;
@@ -184,6 +209,14 @@ export interface SentRowUndo {
   deletedRows?: Array<Record<number, CellSnapshot>>;
 }
 
+export interface SentColUndo {
+  kind: "insertCols" | "deleteCols";
+  startIndex: number;
+  count: number;
+  /** Saved cells for each deleted column (row -> snapshot) so undo can re-insert and restore them. */
+  deletedCols?: Array<Record<number, CellSnapshot>>;
+}
+
 export interface LastSend {
   sentAt: number;
   sheetId: number;
@@ -192,6 +225,7 @@ export interface LastSend {
   summary: string;
   cells: SentCellUndo[];
   rowOps: SentRowUndo[];
+  colOps?: SentColUndo[];
 }
 
 export interface GoogleSheet {

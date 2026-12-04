@@ -132,4 +132,42 @@ describe("local .xlsx workbooks", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("supports insertCols and undo-send on a local .xlsx workbook while preserving cell notes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mirador-xlsx-cols-"));
+    try {
+      const xlsxPath = join(dir, "cols.xlsx");
+      await createSampleXlsx(xlsxPath);
+
+      let doc = newDocument("cols.xlsx");
+      const pulled = makeCtx(dir, doc, agent);
+      await pull.run(pulled.ctx);
+      doc = pulled.getDoc();
+
+      doc = applyOperation(doc, { op: "insertCols", atCol: "B", count: 1 }, agent).document;
+      doc = applyOperation(doc, { op: "set", cell: "B1", value: "Category" }, agent).document;
+      doc = applyOperation(doc, { op: "approveAll" }, you).document;
+
+      const saved = makeCtx(dir, doc, you);
+      await push.run(saved.ctx);
+      doc = saved.getDoc();
+
+      const wb1 = new ExcelJS.Workbook();
+      await wb1.xlsx.readFile(xlsxPath);
+      const ws1 = wb1.getWorksheet("Budget")!;
+      expect(ws1.getRow(1).getCell(2).value).toBe("Category");
+      expect(ws1.getRow(1).getCell(3).value).toBe("Amount");
+      expect(ws1.getRow(4).getCell(3).note).toBe("Auto-summed");
+
+      const undone = makeCtx(dir, doc, you);
+      await undoSend.run(undone.ctx);
+      const wb2 = new ExcelJS.Workbook();
+      await wb2.xlsx.readFile(xlsxPath);
+      const ws2 = wb2.getWorksheet("Budget")!;
+      expect(ws2.getRow(1).getCell(2).value).toBe("Amount");
+      expect(ws2.getRow(4).getCell(2).note).toBe("Auto-summed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

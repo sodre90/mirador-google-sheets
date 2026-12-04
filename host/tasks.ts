@@ -182,7 +182,8 @@ export const undoSend: AppTask<GoogleSheet> = {
     const parts: string[] = [];
     if (plan.restoredCells > 0) parts.push(`${plan.restoredCells} cell${plan.restoredCells === 1 ? "" : "s"}`);
     if (plan.restoredRowOps > 0) parts.push(`${plan.restoredRowOps} row change${plan.restoredRowOps === 1 ? "" : "s"}`);
-    const base = `Undid the last send (${parts.join(" and ") || "restored"}).`;
+    if (plan.restoredColOps > 0) parts.push(`${plan.restoredColOps} column change${plan.restoredColOps === 1 ? "" : "s"}`);
+    const base = `Undid the last send (${parts.join(", ") || "restored"}).`;
     return plan.skipped.length > 0 ? `${base} Skipped: ${plan.skipped.join("; ")}.` : base;
   },
 };

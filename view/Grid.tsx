@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
-import { formatCell, indexToCol, parseCell } from "../shared/a1.ts";
+import { formatCell, formatRect, indexToCol, parseCell, rectCols, rectRows, type CellCoord, type GridRect } from "../shared/a1.ts";
 import {
-  EMPTY_VALUE,
   cellValuesEqual,
   formatCellValue,
   parseUserInput,
@@ -21,11 +20,15 @@ interface GridProps {
   highlightedCells: Set<string>;
   onSelectCell(addr: string, changeId?: string | null): void;
   onCommitCell(addr: string, raw: string): void;
-  onFormatCell(addr: string, patch: Record<string, unknown>): void;
+  onClearRange(range: string): void;
+  onFormatRange(range: string, patch: Record<string, unknown>): void;
   onNoteCell(addr: string, note: string | null): void;
   onCommentCell(addr: string, content: string): void;
+  onAskAgent(range: string, question: string): Promise<void>;
   onInsertRow(atRow: number): void;
   onDeleteRow(startRow: number): void;
+  onInsertCol(atCol: string): void;
+  onDeleteCol(startCol: string): void;
 }
 
 const FILL_SWATCHES = [
@@ -51,6 +54,15 @@ function rawValueForEditor(value: CellValue): string {
   }
 }
 
+function rectFromCoords(a: CellCoord, b: CellCoord): GridRect {
+  return {
+    startRow: Math.min(a.row, b.row),
+    endRow: Math.max(a.row, b.row) + 1,
+    startCol: Math.min(a.col, b.col),
+    endCol: Math.max(a.col, b.col) + 1,
+  };
+}
+
 export function Grid({
   snapshot,
   grid,
@@ -61,12 +73,22 @@ export function Grid({
   highlightedCells,
   onSelectCell,
   onCommitCell,
-  onFormatCell,
+  onClearRange,
+  onFormatRange,
   onNoteCell,
   onCommentCell,
+  onAskAgent,
   onInsertRow,
   onDeleteRow,
+  onInsertCol,
+  onDeleteCol,
 }: GridProps) {
+  const initialCoord = parseCell(selectedCell);
+  const [anchor, setAnchor] = useState<CellCoord>(initialCoord);
+  const [focus, setFocus] = useState<CellCoord>(initialCoord);
+  const draggingRef = useRef(false);
+  const lastEmittedCellRef = useRef<string>(selectedCell);
+
   const [editingCell, setEditingCell] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [formulaDraft, setFormulaDraft] = useState("");
@@ -74,12 +96,34 @@ export function Grid({
   const [noteDraft, setNoteDraft] = useState("");
   const [commentOpen, setCommentOpen] = useState(false);
   const [commentDraft, setCommentDraft] = useState("");
+  const [askOpen, setAskOpen] = useState(false);
+  const [askDraft, setAskDraft] = useState("");
+  const [asking, setAsking] = useState(false);
   const cellInputRef = useRef<HTMLInputElement | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
+  // Sync external cell selection (e.g. clicking a sidebar card or comment thread), never clobbering an active drag.
+  useEffect(() => {
+    if (selectedCell === lastEmittedCellRef.current) return;
+    lastEmittedCellRef.current = selectedCell;
+    const next = parseCell(selectedCell);
+    setAnchor(next);
+    setFocus(next);
+  }, [selectedCell]);
+
+  useEffect(() => {
+    const stop = () => {
+      draggingRef.current = false;
+    };
+    window.addEventListener("mouseup", stop);
+    return () => window.removeEventListener("mouseup", stop);
+  }, []);
+
+  const selection = rectFromCoords(anchor, focus);
+  const selectedRange = formatRect(selection);
+  const isMultiCell = rectRows(selection) > 1 || rectCols(selection) > 1;
   const bounds = visibleGridBounds(snapshot, grid, changes);
-  const selectedCoord = parseCell(selectedCell);
-  const selectedOverlay = cellOverlayAt(snapshot, grid, changes, selectedCoord.row, selectedCoord.col);
+  const selectedOverlay = cellOverlayAt(snapshot, grid, changes, anchor.row, anchor.col);
   const selectedRaw = rawValueForEditor(selectedOverlay.value);
 
   useEffect(() => {
@@ -113,10 +157,20 @@ export function Grid({
     }
   };
 
-  const moveSelection = (dRow: number, dCol: number) => {
-    const nextRow = Math.max(bounds.startRow, Math.min(bounds.endRow - 1, selectedCoord.row + dRow));
-    const nextCol = Math.max(bounds.startCol, Math.min(bounds.endCol - 1, selectedCoord.col + dCol));
-    onSelectCell(formatCell(nextRow, nextCol));
+  const moveSelection = (dRow: number, dCol: number, extend = false) => {
+    const base = extend ? focus : anchor;
+    const nextRow = Math.max(bounds.startRow, Math.min(bounds.endRow - 1, base.row + dRow));
+    const nextCol = Math.max(bounds.startCol, Math.min(bounds.endCol - 1, base.col + dCol));
+    const nextCoord = { row: nextRow, col: nextCol };
+    if (extend) {
+      setFocus(nextCoord);
+    } else {
+      setAnchor(nextCoord);
+      setFocus(nextCoord);
+      const nextAddr = formatCell(nextRow, nextCol);
+      lastEmittedCellRef.current = nextAddr;
+      onSelectCell(nextAddr);
+    }
   };
 
   const handleCellKeyDown = (e: KeyboardEvent<HTMLTableCellElement>, addr: string) => {
@@ -126,19 +180,20 @@ export function Grid({
       startEdit(addr);
     } else if (e.key === "Backspace" || e.key === "Delete") {
       e.preventDefault();
-      onCommitCell(addr, "");
+      if (isMultiCell) onClearRange(selectedRange);
+      else onCommitCell(addr, "");
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      moveSelection(1, 0);
+      moveSelection(1, 0, e.shiftKey);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      moveSelection(-1, 0);
+      moveSelection(-1, 0, e.shiftKey);
     } else if (e.key === "ArrowRight" || e.key === "Tab") {
       e.preventDefault();
-      moveSelection(0, 1);
+      moveSelection(0, 1, e.shiftKey && e.key !== "Tab");
     } else if (e.key === "ArrowLeft") {
       e.preventDefault();
-      moveSelection(0, -1);
+      moveSelection(0, -1, e.shiftKey);
     } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       startEdit(addr, e.key);
@@ -160,22 +215,37 @@ export function Grid({
     }
   };
 
-  const cols: number[] = [];
-  for (let c = bounds.startCol; c < bounds.endCol; c++) cols.push(c);
-
-  // Filter display rows to our visible window bounds (keeping interleaved deleted rows in that span).
   const visibleDisplayRows = grid.displayRows.filter((dr) => {
     if (dr.virtualRow !== null) return dr.virtualRow >= bounds.startRow && dr.virtualRow < bounds.endRow;
     if (dr.origin.kind === "base") return dr.origin.baseRow >= bounds.startRow && dr.origin.baseRow < bounds.endRow;
     return false;
   });
 
+  const visibleDisplayCols = grid.displayCols.filter((dc) => {
+    if (dc.virtualCol !== null) return dc.virtualCol >= bounds.startCol && dc.virtualCol < bounds.endCol;
+    if (dc.origin.kind === "base") return dc.origin.baseCol >= bounds.startCol && dc.origin.baseCol < bounds.endCol;
+    return false;
+  });
+
+  const submitAsk = async () => {
+    const q = askDraft.trim();
+    if (!q || asking) return;
+    setAsking(true);
+    try {
+      await onAskAgent(selectedRange, q);
+      setAskDraft("");
+      setAskOpen(false);
+    } finally {
+      setAsking(false);
+    }
+  };
+
   return (
     <section className="grid-pane">
       <div className="toolbar">
         <div className="formula-group">
           <span className="cell-badge" data-testid="selected-cell">
-            {selectedCell}
+            {selectedRange}
           </span>
           <input
             aria-label="Formula bar"
@@ -203,28 +273,28 @@ export function Grid({
           <button
             type="button"
             className={selectedOverlay.format.bold ? "active" : ""}
-            title="Bold"
+            title={`Bold (${selectedRange})`}
             aria-label="Bold"
-            onClick={() => onFormatCell(selectedCell, { bold: !selectedOverlay.format.bold })}
+            onClick={() => onFormatRange(selectedRange, { bold: !selectedOverlay.format.bold })}
           >
             <strong>B</strong>
           </button>
           <button
             type="button"
             className={selectedOverlay.format.italic ? "active" : ""}
-            title="Italic"
+            title={`Italic (${selectedRange})`}
             aria-label="Italic"
-            onClick={() => onFormatCell(selectedCell, { italic: !selectedOverlay.format.italic })}
+            onClick={() => onFormatRange(selectedRange, { italic: !selectedOverlay.format.italic })}
           >
             <em>I</em>
           </button>
           <button
             type="button"
             className={selectedOverlay.format.numberFormat?.type === "CURRENCY" ? "active" : ""}
-            title="Currency ($#,##0.00)"
+            title={`Currency (${selectedRange})`}
             aria-label="Currency format"
             onClick={() =>
-              onFormatCell(selectedCell, {
+              onFormatRange(selectedRange, {
                 numberFormat:
                   selectedOverlay.format.numberFormat?.type === "CURRENCY"
                     ? null
@@ -237,10 +307,10 @@ export function Grid({
           <button
             type="button"
             className={selectedOverlay.format.numberFormat?.type === "PERCENT" ? "active" : ""}
-            title="Percent (0.0%)"
+            title={`Percent (${selectedRange})`}
             aria-label="Percent format"
             onClick={() =>
-              onFormatCell(selectedCell, {
+              onFormatRange(selectedRange, {
                 numberFormat:
                   selectedOverlay.format.numberFormat?.type === "PERCENT" ? null : { type: "PERCENT", pattern: "0.0%" },
               })
@@ -256,9 +326,9 @@ export function Grid({
               key={s.label}
               type="button"
               className={`swatch-btn ${(selectedOverlay.format.fill ?? null) === s.value ? "active" : ""}`}
-              title={`Fill: ${s.label}`}
+              title={`Fill ${s.label} (${selectedRange})`}
               aria-label={`Fill ${s.label}`}
-              onClick={() => onFormatCell(selectedCell, { fill: s.value })}
+              onClick={() => onFormatRange(selectedRange, { fill: s.value })}
             >
               <span className="swatch" style={{ background: s.swatch }} />
             </button>
@@ -273,6 +343,7 @@ export function Grid({
             onClick={() => {
               setNoteDraft(selectedOverlay.note ?? "");
               setCommentOpen(false);
+              setAskOpen(false);
               setNoteOpen((v) => !v);
             }}
           >
@@ -286,17 +357,39 @@ export function Grid({
               onClick={() => {
                 setCommentDraft("");
                 setNoteOpen(false);
+                setAskOpen(false);
                 setCommentOpen((v) => !v);
               }}
             >
               Comment
             </button>
           )}
-          <button type="button" title={`Insert row at ${selectedCoord.row + 1}`} onClick={() => onInsertRow(selectedCoord.row + 1)}>
+          <button
+            type="button"
+            className={askOpen ? "active" : ""}
+            title={`Ask the agent about ${selectedRange}`}
+            onClick={() => {
+              setNoteOpen(false);
+              setCommentOpen(false);
+              setAskOpen((v) => !v);
+            }}
+          >
+            Ask agent
+          </button>
+
+          <span className="divider" />
+
+          <button type="button" title={`Insert row at ${anchor.row + 1}`} onClick={() => onInsertRow(anchor.row + 1)}>
             + Row
           </button>
-          <button type="button" title={`Delete row ${selectedCoord.row + 1}`} onClick={() => onDeleteRow(selectedCoord.row + 1)}>
+          <button type="button" title={`Delete row ${anchor.row + 1}`} onClick={() => onDeleteRow(anchor.row + 1)}>
             − Row
+          </button>
+          <button type="button" title={`Insert column at ${indexToCol(anchor.col)}`} onClick={() => onInsertCol(indexToCol(anchor.col))}>
+            + Col
+          </button>
+          <button type="button" title={`Delete column ${indexToCol(anchor.col)}`} onClick={() => onDeleteCol(indexToCol(anchor.col))}>
+            − Col
           </button>
         </div>
       </div>
@@ -373,16 +466,70 @@ export function Grid({
         </div>
       )}
 
+      {askOpen && (
+        <div className="note-popover ask-popover">
+          <label className="quiet" htmlFor="ask-agent-input">
+            Ask the agent about <strong>{selectedRange}</strong>
+          </label>
+          <textarea
+            id="ask-agent-input"
+            value={askDraft}
+            rows={2}
+            placeholder="What should the agent check or change in these cells?"
+            onChange={(e) => setAskDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                void submitAsk();
+              }
+            }}
+          />
+          <div className="row">
+            <button type="button" className="primary" disabled={!askDraft.trim() || asking} onClick={() => void submitAsk()}>
+              {asking ? "Sending…" : "Send to agent"}
+            </button>
+            <button type="button" onClick={() => setAskOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="table-wrap" ref={tableWrapRef}>
         <table className="sheet-grid" role="grid">
           <thead>
             <tr>
               <th className="corner" />
-              {cols.map((col) => (
-                <th key={col} scope="col" className={selectedCoord.col === col ? "col-selected" : ""}>
-                  {indexToCol(col)}
-                </th>
-              ))}
+              {visibleDisplayCols.map((dc, cIdx) => {
+                if (dc.deletedBy) {
+                  return (
+                    <th
+                      key={`delcol-${dc.deletedBy}-${cIdx}`}
+                      scope="col"
+                      className="deleted-hdr"
+                      data-deleted-col-by={dc.deletedBy}
+                      title="Pending column deletion"
+                    >
+                      −
+                    </th>
+                  );
+                }
+                const vCol = dc.virtualCol!;
+                const isSelectedCol = vCol >= selection.startCol && vCol < selection.endCol;
+                const isInsertedCol = dc.insertedBy !== null;
+                return (
+                  <th
+                    key={`col-${vCol}`}
+                    scope="col"
+                    data-col={indexToCol(vCol)}
+                    data-inserted-col-by={dc.insertedBy ?? undefined}
+                    className={`${isSelectedCol ? "col-selected" : ""} ${isInsertedCol ? "inserted-hdr" : ""}`}
+                    title={isInsertedCol ? "Pending inserted column" : `Column ${indexToCol(vCol)}`}
+                  >
+                    {isInsertedCol ? `+${indexToCol(vCol)}` : indexToCol(vCol)}
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody>
@@ -399,10 +546,11 @@ export function Grid({
                     <th scope="row" className="row-hdr deleted-hdr" title="Pending row deletion">
                       −
                     </th>
-                    {cols.map((col) => {
-                      const v = dr.deletedValues?.[col];
+                    {visibleDisplayCols.map((dc, cIdx) => {
+                      const baseCol = dc.origin.kind === "base" ? dc.origin.baseCol : null;
+                      const v = baseCol !== null ? dr.deletedValues?.[baseCol] : undefined;
                       return (
-                        <td key={col} className="cell-deleted">
+                        <td key={cIdx} className="cell-deleted">
                           {v ? <del>{formatCellValue(v)}</del> : ""}
                         </td>
                       );
@@ -412,35 +560,63 @@ export function Grid({
               }
 
               const vRow = dr.virtualRow!;
-              const isInserted = dr.insertedBy !== null;
-              const isActiveIns = isInserted && activeChangeId === dr.insertedBy;
+              const isInsertedRow = dr.insertedBy !== null;
+              const isActiveIns = isInsertedRow && activeChangeId === dr.insertedBy;
+              const isSelectedRow = vRow >= selection.startRow && vRow < selection.endRow;
 
               return (
                 <tr
                   key={`row-${vRow}`}
-                  className={`${isInserted ? "row-inserted" : ""} ${isActiveIns ? "row-active-change" : ""}`}
+                  className={`${isInsertedRow ? "row-inserted" : ""} ${isActiveIns ? "row-active-change" : ""}`}
                   data-row={vRow + 1}
                   data-inserted-by={dr.insertedBy ?? undefined}
                 >
                   <th
                     scope="row"
-                    className={`row-hdr ${selectedCoord.row === vRow ? "row-selected" : ""} ${isInserted ? "inserted-hdr" : ""}`}
-                    title={isInserted ? "Pending inserted row" : `Row ${vRow + 1}`}
+                    className={`row-hdr ${isSelectedRow ? "row-selected" : ""} ${isInsertedRow ? "inserted-hdr" : ""}`}
+                    title={isInsertedRow ? "Pending inserted row" : `Row ${vRow + 1}`}
                   >
-                    {isInserted ? `+${vRow + 1}` : vRow + 1}
+                    {isInsertedRow ? `+${vRow + 1}` : vRow + 1}
                   </th>
-                  {cols.map((col) => {
+                  {visibleDisplayCols.map((dc, cIdx) => {
+                    if (dc.deletedBy) {
+                      const baseRow = dr.origin.kind === "base" ? dr.origin.baseRow : null;
+                      const v = baseRow !== null ? dc.deletedValues?.[baseRow] : undefined;
+                      return (
+                        <td
+                          key={`delc-${cIdx}`}
+                          className="cell-deleted col-deleted"
+                          data-deleted-col-by={dc.deletedBy}
+                          onClick={() => onSelectCell(selectedCell, dc.deletedBy)}
+                        >
+                          {v ? <del>{formatCellValue(v)}</del> : ""}
+                        </td>
+                      );
+                    }
+
+                    const col = dc.virtualCol!;
                     const addr = formatCell(vRow, col);
                     const ov = cellOverlayAt(snapshot, grid, changes, vRow, col);
-                    const isSelected = selectedCell === addr;
+                    const isAnchor = anchor.row === vRow && anchor.col === col;
+                    const inSelection =
+                      vRow >= selection.startRow &&
+                      vRow < selection.endRow &&
+                      col >= selection.startCol &&
+                      col < selection.endCol;
                     const isEditing = editingCell === addr;
                     const isHighlighted = highlightedCells.has(addr);
                     const pendingVal = ov.valueChange !== null;
                     const pendingFmt = ov.formatChange !== null;
                     const pendingNote = ov.noteChange !== null;
                     const hasComment = ov.comments.length > 0 || ov.commentChange !== null;
+                    const isInsertedCol = dc.insertedBy !== null;
                     const linkedChangeId =
-                      ov.valueChange?.id ?? ov.noteChange?.id ?? ov.commentChange?.id ?? ov.formatChange?.id ?? dr.insertedBy;
+                      ov.valueChange?.id ??
+                      ov.noteChange?.id ??
+                      ov.commentChange?.id ??
+                      ov.formatChange?.id ??
+                      dr.insertedBy ??
+                      dc.insertedBy;
 
                     const cellStyle: CSSProperties = {};
                     if (ov.format.bold) cellStyle.fontWeight = 700;
@@ -450,8 +626,10 @@ export function Grid({
                     const isNumeric = ov.value.kind === "number" || (ov.value.kind === "formula" && /^[\d$€£+\-.,%\s]+$/.test(ov.formatted));
                     const classes = [
                       "cell",
-                      isSelected ? "selected" : "",
+                      isAnchor ? "selected" : "",
+                      inSelection && isMultiCell ? "in-selection" : "",
                       isHighlighted ? "highlighted" : "",
+                      isInsertedCol ? "col-inserted" : "",
                       pendingVal ? "pending-value" : "",
                       pendingVal && ov.valueChange?.author === "you" ? "pending-yours" : "",
                       pendingFmt ? "pending-format" : "",
@@ -474,15 +652,26 @@ export function Grid({
 
                     return (
                       <td
-                        key={col}
+                        key={`c-${col}`}
                         data-cell={addr}
-                        tabIndex={isSelected ? 0 : -1}
+                        tabIndex={isAnchor ? 0 : -1}
                         className={classes}
                         style={cellStyle}
                         title={tooltip || undefined}
-                        onClick={() => {
+                        onMouseDown={(e) => {
                           if (editingCell && editingCell !== addr) commitEdit(editingCell, draft);
-                          onSelectCell(addr, linkedChangeId);
+                          if (e.shiftKey) {
+                            setFocus({ row: vRow, col });
+                          } else {
+                            setAnchor({ row: vRow, col });
+                            setFocus({ row: vRow, col });
+                            draggingRef.current = true;
+                            lastEmittedCellRef.current = addr;
+                            onSelectCell(addr, linkedChangeId);
+                          }
+                        }}
+                        onMouseOver={() => {
+                          if (draggingRef.current) setFocus({ row: vRow, col });
                         }}
                         onDoubleClick={() => startEdit(addr)}
                         onKeyDown={(e) => handleCellKeyDown(e, addr)}

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -458,4 +458,50 @@ test("local .xlsx workbook opens via documentFor, edits, saves to disk, and undo
     `),
   );
   expect(restored.value).toBe(10.5);
+});
+
+test("multi-cell drag selection formats a range, asks the agent, and inserts a column", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-sheets", file: "drag-cols.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  const frame = view(page);
+  await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
+  await mirador.untilFramePainted(page, page.locator(".canvas-panel:visible .canvas-frame.app iframe"));
+
+  // Drag-select A2:B3 with real mouse movement -> badge displays A2:B3.
+  const a2Box = (await frame.locator('[data-cell="A2"]').boundingBox())!;
+  const b3Box = (await frame.locator('[data-cell="B3"]').boundingBox())!;
+  await page.mouse.move(a2Box.x + a2Box.width / 2, a2Box.y + a2Box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(b3Box.x + b3Box.width / 2, b3Box.y + b3Box.height / 2, { steps: 4 });
+  await page.mouse.up();
+  await expect(frame.getByTestId("selected-cell")).toHaveText("A2:B3");
+
+  // Formatting toolbar applies Bold to the full A2:B3 selection.
+  await frame.getByRole("button", { name: "Bold" }).click();
+  await expect(frame.locator(".change-card")).toContainText("Format A2:B3: bold");
+
+  // Ask agent sends the selected range and cell values to the conversation's agent.
+  await frame.getByRole("button", { name: "Ask agent" }).click();
+  await frame.getByLabel(/Ask the agent about A2:B3/).fill("Check these fruit prices");
+  await frame.getByRole("button", { name: "Send to agent" }).click();
+  await expect.poll(() => readFileSync(join(host.root, "prompts"), "utf8")).toContain("regarding A2:B3");
+  const sentPrompt = readFileSync(join(host.root, "prompts"), "utf8");
+  expect(sentPrompt).toContain('"Apples"');
+  expect(sentPrompt).toContain("Check these fruit prices");
+
+  // Insert column at A via toolbar button: A2:B3 format re-anchors cleanly to B2:C3!
+  await frame.locator('[data-cell="A1"]').click();
+  await frame.getByRole("button", { name: "+ Col" }).click();
+  await expect(frame.locator("th[data-inserted-col-by]")).toHaveText("+A");
+  await expect(frame.locator(".change-card").first()).toContainText("Format B2:C3: bold");
+  await expect(frame.locator(".change-card")).toHaveCount(2);
+
+  await frame.getByRole("button", { name: /Send to Google Sheets \(2\)/ }).click();
+  await expect(frame.locator(".task.done")).toContainText("Sent 2 changes");
+  expect(google.batches).toHaveLength(1);
+  const sentJson = JSON.stringify(google.batches[0]!.requests);
+  expect(sentJson).toContain('"dimension":"COLUMNS"');
 });

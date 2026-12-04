@@ -119,6 +119,15 @@ export function shiftRectRows(rect: GridRect, delta: number): GridRect {
   };
 }
 
+export function shiftRectCols(rect: GridRect, delta: number): GridRect {
+  return {
+    startRow: rect.startRow,
+    endRow: rect.endRow,
+    startCol: rect.startCol + delta,
+    endCol: rect.endCol + delta,
+  };
+}
+
 /** Formats a tab + A1 range for Google Sheets API query params, quoting sheet titles when needed. */
 export function formatQualifiedRange(tab: string | null, range: string): string {
   const cleanRange = formatRect(parseA1Range(range));

@@ -310,6 +310,7 @@ textarea {
   table-layout: fixed;
   width: max-content;
   min-width: 100%;
+  user-select: none;
 }
 
 .sheet-grid th,
@@ -379,6 +380,24 @@ textarea {
 .sheet-grid td.cell.selected {
   box-shadow: inset 0 0 0 2px light-dark(#188038, #81c995);
   z-index: 1;
+}
+
+.sheet-grid td.cell.in-selection {
+  background: light-dark(#e6f4ea, #1a3322);
+}
+
+.sheet-grid td.cell.col-inserted {
+  background: light-dark(#e6f4ea, #172b1e);
+}
+
+.sheet-grid td.col-deleted {
+  background: light-dark(#fce8e6, #3b1c1a);
+  color: light-dark(#a50e0e, #f28b82);
+  opacity: 0.85;
+}
+
+.ask-popover {
+  background: light-dark(#f0f6ff, #1a2433);
 }
 
 .sheet-grid td.cell.highlighted {
