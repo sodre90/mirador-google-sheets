@@ -423,6 +423,24 @@ describe("Google Sheets document & operations", () => {
     expect(snap.cells["A2"]?.hasDropdown).toBe(true);
     // Conditional formatting stays in `display`, not `format`, so Send conflict checks stay clean.
     expect(snap.cells["A2"]?.format).toBeUndefined();
+
+    // Empty cells with only Google Sheets default effectiveFormat (OVERFLOW_CELL / LEFT / BOTTOM) are skipped,
+    // while empty cells with an explicit background fill keep only their fill.
+    resp.sheets![0]!.data![0]!.rowData!.push({
+      values: [
+        { effectiveFormat: { wrapStrategy: "OVERFLOW_CELL", horizontalAlignment: "LEFT", verticalAlignment: "BOTTOM" } },
+        {
+          effectiveFormat: {
+            backgroundColorStyle: { rgbColor: { red: 1, green: 0.95, blue: 0.8 } },
+            wrapStrategy: "WRAP",
+            verticalAlignment: "TOP",
+          },
+        },
+      ],
+    });
+    const trimmed = snapshotOf(resp, resp, "A1:AZ200", "ana@example.com", 1000);
+    expect(trimmed.cells["A5"]).toBeUndefined();
+    expect(trimmed.cells["B5"]?.display).toEqual({ fill: "#fff2cc" });
   });
 
   test("unchanged empty cells in a range set are not marked as pending/cleared, and same-tab narrow pulls keep the rest of the sheet", () => {

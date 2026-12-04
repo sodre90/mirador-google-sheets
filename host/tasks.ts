@@ -1,14 +1,17 @@
+import { statSync } from "node:fs";
 import type { AppTask, AppTaskContext } from "../mirador/api.ts";
-import { formatQualifiedRange, formatRect, indexToCol } from "../shared/a1.ts";
-import { snapshotOf } from "../shared/convert.ts";
+import { formatQualifiedRange, formatRect, indexToCol, parseA1Range, rectContains } from "../shared/a1.ts";
+import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
 import { DEFAULT_RANGE, type GoogleSheet, type LastSend, type Snapshot, type TabMeta } from "../shared/document.ts";
 import { planPush, planUndoSend } from "../shared/push.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
   batchUpdate,
+  clearAuthCache,
   getMetadata,
   getSpreadsheetRange,
   GoogleError,
+  invalidateToken,
   signedInAccounts,
   signIn,
   SignInNeeded,
@@ -17,6 +20,36 @@ import {
 import { applyBatchToXlsx, readXlsxSnapshot } from "./xlsx.ts";
 
 const NOBODY_SIGNED_IN = `No Google account is signed in yet: sign in with ${SIGN_IN} in the view.`;
+const META_TTL_MS = 5 * 60 * 1000;
+
+const metadataCache = new Map<string, { meta: GoogleSpreadsheetResponse; at: number }>();
+const tabSnapshotCache = new Map<string, { snapshot: Snapshot; mtimeMs?: number }>();
+
+const apiBaseKey = () => process.env.GOOGLE_SHEETS_API_URL ?? "https://sheets.googleapis.com";
+const googleTabPrefix = (spreadsheetId: string) => `g:${apiBaseKey()}\0${spreadsheetId}\0`;
+const googleTabKey = (spreadsheetId: string, tab: string) => `${googleTabPrefix(spreadsheetId)}${tab}`;
+const localTabPrefix = (absPath: string) => `l:${absPath}\0`;
+const localTabKey = (absPath: string, tab: string) => `${localTabPrefix(absPath)}${tab}`;
+
+function clearTabsWithPrefix(prefix: string) {
+  for (const key of tabSnapshotCache.keys()) {
+    if (key.startsWith(prefix)) tabSnapshotCache.delete(key);
+  }
+}
+
+export function clearTaskCaches() {
+  clearAuthCache();
+  metadataCache.clear();
+  tabSnapshotCache.clear();
+}
+
+function fileMtimeMs(absPath: string): number | undefined {
+  try {
+    return statSync(absPath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
 
 function wholeRangeForTab(tabs: TabMeta[], tabTitle: string): string {
   const meta = tabs.find((t) => t.title === tabTitle);
@@ -31,11 +64,12 @@ async function read(
   signal: AbortSignal,
   tabOverride?: string | null,
   rangeOverride?: string,
+  useCache = false,
 ): Promise<{ snapshot: Snapshot; token: string }> {
   if (!document.spreadsheetId) {
     throw new Error('No sheet is linked yet: apply { "op": "link", "url": "<the sheet\'s address>" } first.');
   }
-  const accounts = await signedInAccounts();
+  const accounts = await signedInAccounts(!useCache);
   if (!accounts.length) throw new SignInNeeded(NOBODY_SIGNED_IN);
   const last = document.snapshot?.account;
   const ordered = last && accounts.includes(last) ? [last, ...accounts.filter((a) => a !== last)] : accounts;
@@ -43,23 +77,52 @@ async function read(
   const targetTab = tabOverride !== undefined ? tabOverride : document.window.tab;
   const targetRange = rangeOverride ?? document.window.range;
   const qualifiedRange = formatQualifiedRange(targetTab, targetRange);
+  const metaKey = `${apiBaseKey()}\0${document.spreadsheetId}`;
+
+  const fetchWithToken = async (token: string) => {
+    const cachedMeta = metadataCache.get(metaKey);
+    const metaFresh = useCache && cachedMeta && Date.now() - cachedMeta.at < META_TTL_MS ? cachedMeta.meta : null;
+    if (metaFresh) {
+      const grid = await getSpreadsheetRange(token, document.spreadsheetId!, qualifiedRange, signal);
+      return { meta: metaFresh, grid };
+    }
+    const [meta, grid] = await Promise.all([
+      getMetadata(token, document.spreadsheetId!, signal),
+      getSpreadsheetRange(token, document.spreadsheetId!, qualifiedRange, signal),
+    ]);
+    metadataCache.set(metaKey, { meta, at: Date.now() });
+    return { meta, grid };
+  };
 
   for (const account of ordered) {
     let token: string;
     try {
-      token = await tokenFor(account);
+      token = await tokenFor(account, !useCache);
     } catch (error) {
       refusals.push((error as Error).message);
       continue;
     }
     try {
-      const [meta, grid] = await Promise.all([
-        getMetadata(token, document.spreadsheetId, signal),
-        getSpreadsheetRange(token, document.spreadsheetId, qualifiedRange, signal),
-      ]);
+      const { meta, grid } = await fetchWithToken(token);
       const snapshot = snapshotOf(grid, meta, targetRange, account, Date.now());
+      tabSnapshotCache.set(googleTabKey(document.spreadsheetId, snapshot.tab), { snapshot });
       return { snapshot, token };
     } catch (error) {
+      if (error instanceof GoogleError && error.status === 401) {
+        // Cached access token may have expired early; refresh once before trying the next account.
+        invalidateToken(account);
+        try {
+          token = await tokenFor(account, true);
+          const { meta, grid } = await fetchWithToken(token);
+          const snapshot = snapshotOf(grid, meta, targetRange, account, Date.now());
+          tabSnapshotCache.set(googleTabKey(document.spreadsheetId, snapshot.tab), { snapshot });
+          return { snapshot, token };
+        } catch (retryError) {
+          if (!(retryError instanceof GoogleError) || ![401, 403, 404].includes(retryError.status)) throw retryError;
+          refusals.push(`${account} can't open it (${retryError.status}).`);
+          continue;
+        }
+      }
       if (!(error instanceof GoogleError) || ![401, 403, 404].includes(error.status)) throw error;
       refusals.push(`${account} can't open it (${error.status}).`);
     }
@@ -73,14 +136,75 @@ export const pull: AppTask<GoogleSheet> = {
   title: "Read the sheet from Google Sheets or local .xlsx",
   async run({ document, file, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
     progress(null, document.localFile ? `Reading ${document.localFile}` : "Reading the sheet");
-    const snapshot = document.localFile
-      ? await readXlsxSnapshot(file(document.localFile), document.window, Date.now())
-      : (await read(document, signal)).snapshot;
+    let snapshot: Snapshot;
+    if (document.localFile) {
+      const abs = file(document.localFile);
+      clearTabsWithPrefix(localTabPrefix(abs));
+      snapshot = await readXlsxSnapshot(abs, document.window, Date.now());
+      tabSnapshotCache.set(localTabKey(abs, snapshot.tab), { snapshot, mtimeMs: fileMtimeMs(abs) });
+    } else {
+      if (document.spreadsheetId) clearTabsWithPrefix(googleTabPrefix(document.spreadsheetId));
+      snapshot = (await read(document, signal, undefined, undefined, false)).snapshot;
+    }
     await apply({ op: "pulled", snapshot });
     const count = Object.keys(snapshot.cells).length;
     const commentCount = (snapshot.comments ?? []).filter((c) => c.status === "OPEN").length;
     const commentPart = commentCount > 0 ? `, ${commentCount} open comment${commentCount === 1 ? "" : "s"}` : "";
     return `Read “${snapshot.title}” (${snapshot.tab} · ${formatRect(snapshot.range)}) as ${snapshot.account}: ${count} cell${count === 1 ? "" : "s"}${commentPart}.`;
+  },
+};
+
+export const switchTab: AppTask<GoogleSheet> = {
+  title: "Switch to another tab",
+  async run({ document, file, apply, progress, signal }: AppTaskContext<GoogleSheet>) {
+    const wantedTab = document.window.tab;
+    const wantedRect = parseA1Range(document.window.range);
+
+    // Seed the cache with the outgoing tab (e.g. loaded from disk before a restart) so returning to it is instant.
+    if (document.snapshot) {
+      if (document.localFile) {
+        const abs = file(document.localFile);
+        const curKey = localTabKey(abs, document.snapshot.tab);
+        const mtime = fileMtimeMs(abs);
+        if (!tabSnapshotCache.has(curKey) && mtime !== undefined && mtime <= document.snapshot.pulledAt) {
+          tabSnapshotCache.set(curKey, { snapshot: document.snapshot, mtimeMs: mtime });
+        }
+      } else if (document.spreadsheetId) {
+        const curKey = googleTabKey(document.spreadsheetId, document.snapshot.tab);
+        if (!tabSnapshotCache.has(curKey)) {
+          tabSnapshotCache.set(curKey, { snapshot: document.snapshot });
+        }
+      }
+    }
+
+    if (wantedTab) {
+      if (document.localFile) {
+        const abs = file(document.localFile);
+        const cached = tabSnapshotCache.get(localTabKey(abs, wantedTab));
+        if (cached && cached.mtimeMs === fileMtimeMs(abs) && rectContains(cached.snapshot.range, wantedRect)) {
+          await apply({ op: "pulled", snapshot: cached.snapshot });
+          return `Switched to “${cached.snapshot.tab}”.`;
+        }
+      } else if (document.spreadsheetId) {
+        const cached = tabSnapshotCache.get(googleTabKey(document.spreadsheetId, wantedTab));
+        if (cached && rectContains(cached.snapshot.range, wantedRect)) {
+          await apply({ op: "pulled", snapshot: cached.snapshot });
+          return `Switched to “${cached.snapshot.tab}”.`;
+        }
+      }
+    }
+
+    progress(null, `Opening ${wantedTab ?? "tab"}`);
+    let snapshot: Snapshot;
+    if (document.localFile) {
+      const abs = file(document.localFile);
+      snapshot = await readXlsxSnapshot(abs, document.window, Date.now());
+      tabSnapshotCache.set(localTabKey(abs, snapshot.tab), { snapshot, mtimeMs: fileMtimeMs(abs) });
+    } else {
+      snapshot = (await read(document, signal, undefined, undefined, true)).snapshot;
+    }
+    await apply({ op: "pulled", snapshot });
+    return `Opened “${snapshot.tab}” (${Object.keys(snapshot.cells).length} cells).`;
   },
 };
 
@@ -109,14 +233,15 @@ export const push: AppTask<GoogleSheet> = {
     let activeFresh: Snapshot | null = null;
     let lastSend: LastSend | null = null;
 
-    for (const tabName of approvedTabs) {
+    for (let i = 0; i < approvedTabs.length; i++) {
+      const tabName = approvedTabs[i]!;
       const isCurrentTab = tabName === activeTab;
       const tabRange = isCurrentTab ? formatRect(document.snapshot.range) : wholeRangeForTab(document.snapshot.tabs, tabName);
       let fresh: Snapshot;
       if (document.localFile) {
         fresh = await readXlsxSnapshot(file(document.localFile), { tab: tabName, range: tabRange }, Date.now(), tabName);
       } else {
-        const res = await read(document, signal, tabName, tabRange);
+        const res = await read(document, signal, tabName, tabRange, true);
         fresh = res.snapshot;
         token = res.token;
       }
@@ -138,16 +263,22 @@ export const push: AppTask<GoogleSheet> = {
     if (allRequests.length > 0) {
       progress(null, `${document.localFile ? "Saving" : "Sending"} ${allSent.length} change${allSent.length === 1 ? "" : "s"}`);
       if (document.localFile) {
+        const abs = file(document.localFile);
         for (const item of perTabXlsx) {
-          await applyBatchToXlsx(file(document.localFile), item.tab, item.requests);
+          await applyBatchToXlsx(abs, item.tab, item.requests);
+          tabSnapshotCache.delete(localTabKey(abs, item.tab));
         }
         progress(null, `Reading updated ${document.localFile}`);
-        latest = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), activeTab);
+        latest = await readXlsxSnapshot(abs, document.window, Date.now(), activeTab);
+        tabSnapshotCache.set(localTabKey(abs, latest.tab), { snapshot: latest, mtimeMs: fileMtimeMs(abs) });
       } else {
         await batchUpdate(token!, document.spreadsheetId!, allRequests, signal);
+        for (const tabName of approvedTabs) {
+          tabSnapshotCache.delete(googleTabKey(document.spreadsheetId!, tabName));
+        }
         progress(null, "Reading the updated sheet");
         try {
-          ({ snapshot: latest } = await read(document, signal, activeTab, formatRect(document.snapshot.range)));
+          ({ snapshot: latest } = await read(document, signal, activeTab, formatRect(document.snapshot.range), true));
         } catch {
           // The batchUpdate succeeded even if the follow-up read failed; keep the last known snapshot.
         }
@@ -186,7 +317,7 @@ export const undoSend: AppTask<GoogleSheet> = {
     if (document.localFile) {
       fresh = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), lastSend.tab);
     } else {
-      const res = await read(document, signal, lastSend.tab);
+      const res = await read(document, signal, lastSend.tab, undefined, true);
       fresh = res.snapshot;
       token = res.token;
     }
@@ -199,14 +330,18 @@ export const undoSend: AppTask<GoogleSheet> = {
     progress(null, "Restoring previous values, notes and formats");
     let latest = fresh;
     if (document.localFile) {
-      await applyBatchToXlsx(file(document.localFile), lastSend.tab, plan.requests);
+      const abs = file(document.localFile);
+      await applyBatchToXlsx(abs, lastSend.tab, plan.requests);
+      tabSnapshotCache.delete(localTabKey(abs, lastSend.tab));
       progress(null, `Reading restored ${document.localFile}`);
-      latest = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), lastSend.tab);
+      latest = await readXlsxSnapshot(abs, document.window, Date.now(), lastSend.tab);
+      tabSnapshotCache.set(localTabKey(abs, latest.tab), { snapshot: latest, mtimeMs: fileMtimeMs(abs) });
     } else {
       await batchUpdate(token!, document.spreadsheetId!, plan.requests, signal);
+      tabSnapshotCache.delete(googleTabKey(document.spreadsheetId!, lastSend.tab));
       progress(null, "Reading the restored sheet");
       try {
-        ({ snapshot: latest } = await read(document, signal, lastSend.tab));
+        ({ snapshot: latest } = await read(document, signal, lastSend.tab, undefined, true));
       } catch {
         // Undo batchUpdate succeeded even if the follow-up read failed.
       }

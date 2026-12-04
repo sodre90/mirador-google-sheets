@@ -86,6 +86,7 @@ let gcloud: ReturnType<typeof fakeGcloud>;
 
 const google = {
   batches: [] as { requests: unknown[] }[],
+  gets: 0,
   server: null as Server | null,
   spreadsheet: makeFixture(),
 };
@@ -103,6 +104,7 @@ function startGoogle(): Promise<string> {
         google.batches.push(JSON.parse(body));
         response.end(JSON.stringify({ spreadsheetId: google.spreadsheet.spreadsheetId, replies: [] }));
       } else {
+        google.gets++;
         const parsed = new globalThis.URL(request.url ?? "/", "http://127.0.0.1");
         const ranges = parsed.searchParams.get("ranges");
         if (ranges && ranges.includes("!") && google.spreadsheet.sheets) {
@@ -152,6 +154,7 @@ test.afterAll(async () => {
 test.afterEach(() => {
   google.spreadsheet = makeFixture();
   google.batches.length = 0;
+  google.gets = 0;
 });
 
 let workspaceAdded = false;
@@ -556,6 +559,7 @@ test("renders merged headers across frozen panes, column widths, wrapping, condi
   // Bottom tab bar shows both tabs and dismiss button hides the status banner.
   await expect(frame.locator('[data-sheet-tab="Budget"]')).toHaveAttribute("aria-selected", "true");
   await expect(frame.locator('[data-sheet-tab="Summary"]')).toBeVisible();
+  await mirador.untilFramePainted(page, page.locator(".canvas-panel:visible .canvas-frame.app iframe"));
   await frame.getByRole("button", { name: "Dismiss status" }).click();
   await expect(frame.locator(".task.done")).toHaveCount(0);
 });
@@ -641,20 +645,29 @@ test("switching tabs via bottom tab bar or cross-tab change card loads the targe
   const frame = view(page);
   await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
 
-  // Click Summary in the bottom tab bar -> actually switches to Summary and shows Q4 Summary!
+  // Click Summary in the bottom tab bar -> actually switches to Summary with 1 GET (cached metadata + token)!
+  const getsBeforeSummary = google.gets;
   await frame.locator('[data-sheet-tab="Summary"]').click();
   await expect(frame.locator('[data-sheet-tab="Summary"]')).toHaveAttribute("aria-selected", "true");
   await expect(frame.locator('[data-cell="A1"]')).toHaveText("Q4 Summary");
+  expect(google.gets - getsBeforeSummary).toBe(1);
 
   // Propose c2 on Summary (B1).
   await tool(conv, "apply", { op: { op: "set", cell: "B1", value: "Green" } });
 
-  // Clicking c1 (on Budget, while viewing Summary) switches back to Budget and highlights B2!
+  // Clicking c1 (on Budget, while viewing Summary) switches back to Budget from cache (0 HTTP GETs!) and highlights B2!
+  const getsBeforeReturn = google.gets;
   await expect(frame.locator('[data-change-id="c1"] .tab-chip')).toHaveText("Budget");
   await frame.locator('[data-change-id="c1"]').click();
   await expect(frame.locator('[data-sheet-tab="Budget"]')).toHaveAttribute("aria-selected", "true");
   await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
   await expect(frame.locator('[data-cell="B2"]')).toHaveClass(/highlighted/);
+  expect(google.gets).toBe(getsBeforeReturn);
+
+  // Explicit "Read again" still fetches fresh data from Google Sheets.
+  await frame.getByRole("button", { name: "Read again" }).click();
+  await expect(frame.locator(".task.done")).toContainText("Read");
+  expect(google.gets).toBeGreaterThan(getsBeforeReturn);
 
   // Approve both cross-tab changes and Send -> one batchUpdate sends BOTH sheetId 42 (Budget) and sheetId 99 (Summary)!
   await frame.getByRole("button", { name: "Approve all" }).click();

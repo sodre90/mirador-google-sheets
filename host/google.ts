@@ -10,6 +10,23 @@ const gcloudProgram = () => process.env.GOOGLE_SHEETS_GCLOUD ?? "gcloud";
 export const gcloudConfig = () => process.env.GOOGLE_SHEETS_GCLOUD_CONFIG ?? join(homedir(), ".mirador", "google-docs", "gcloud");
 const sheetsApi = () => process.env.GOOGLE_SHEETS_API_URL ?? "https://sheets.googleapis.com";
 
+const ACCOUNTS_TTL_MS = 5 * 60 * 1000;
+const TOKEN_TTL_MS = 45 * 60 * 1000;
+
+let cachedAccounts: { key: string; accounts: string[]; at: number } | null = null;
+const cachedTokens = new Map<string, { token: string; at: number }>();
+
+const envKey = () => `${gcloudProgram()}\0${gcloudConfig()}`;
+
+export function invalidateToken(account: string) {
+  cachedTokens.delete(`${envKey()}\0${account}`);
+}
+
+export function clearAuthCache() {
+  cachedAccounts = null;
+  cachedTokens.clear();
+}
+
 export class SignInNeeded extends Error {}
 
 async function gcloud(args: string[], signal?: AbortSignal) {
@@ -36,30 +53,48 @@ const reasonOf = (stderr: string) =>
     .slice(0, 2)
     .join(" ");
 
-export async function signedInAccounts(): Promise<string[]> {
+export async function signedInAccounts(forceFresh = false): Promise<string[]> {
+  const key = envKey();
+  const now = Date.now();
+  if (!forceFresh && cachedAccounts && cachedAccounts.key === key && now - cachedAccounts.at < ACCOUNTS_TTL_MS) {
+    return cachedAccounts.accounts;
+  }
   const { code, stdout, stderr } = await gcloud(["auth", "list", "--format=value(account)"]);
   if (code !== 0) throw new Error(`gcloud couldn't list the signed-in accounts: ${reasonOf(stderr)}`);
-  return stdout
+  const accounts = stdout
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
+  cachedAccounts = { key, accounts, at: now };
+  return accounts;
 }
 
-export async function tokenFor(account: string): Promise<string> {
+export async function tokenFor(account: string, forceFresh = false): Promise<string> {
+  const key = `${envKey()}\0${account}`;
+  const now = Date.now();
+  const hit = cachedTokens.get(key);
+  if (!forceFresh && hit && now - hit.at < TOKEN_TTL_MS) {
+    return hit.token;
+  }
   const { code, stdout, stderr } = await gcloud(["auth", "print-access-token", account]);
   if (code !== 0) {
+    cachedTokens.delete(key);
     throw new SignInNeeded(
       `${account}'s Google sign-in has ended or needs confirming (${reasonOf(stderr) || `gcloud exited with ${code}`}): sign it in again.`,
     );
   }
-  return stdout.trim();
+  const token = stdout.trim();
+  cachedTokens.set(key, { token, at: now });
+  return token;
 }
 
 /** Opens the browser on Google's sign-in and stores the credentials in the shared gcloud folder. */
 export async function signIn(signal: AbortSignal): Promise<void> {
+  clearAuthCache();
   const { code, stderr } = await gcloud(["auth", "login", "--enable-gdrive-access", "--no-activate", "--force", "--brief"], signal);
   if (signal.aborted) throw new Error("Stopped before the sign-in ended.");
   if (code !== 0) throw new Error(`The sign-in didn't finish: ${reasonOf(stderr) || `gcloud exited with ${code}`}`);
+  clearAuthCache();
 }
 
 export class GoogleError extends Error {

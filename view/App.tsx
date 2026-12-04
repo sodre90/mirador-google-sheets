@@ -31,7 +31,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const [scrollRequest, setScrollRequest] = useState<{ cell: string; changeId?: string | null; seq: number } | null>(null);
   const pendingTabScrollRef = useRef<{ tab: string; cell: string; changeId?: string | null } | null>(null);
   const pendingPullRef = useRef<
-    | { kind: "window"; tab: string | null; range: string }
+    | { kind: "window"; tab: string | null; range: string; task: "pull" | "switch-tab" }
     | { kind: "link"; url: string }
     | null
   >(null);
@@ -47,7 +47,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
     if (!pending || busy) return;
     if (pending.kind === "window" && doc.window.tab === pending.tab && doc.window.range === pending.range) {
       pendingPullRef.current = null;
-      window.mirador.run("pull");
+      window.mirador.run(pending.task);
     } else if (pending.kind === "link" && doc.url === pending.url && doc.spreadsheetId) {
       pendingPullRef.current = null;
       window.mirador.run("pull");
@@ -134,7 +134,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
     window.mirador.apply({ op: "link", url: trimmed, range: rangeInput.trim() || undefined });
   };
 
-  const applyWindowAndPull = (tab: string | null, range: string) => {
+  const applyWindowAndPull = (tab: string | null, range: string, task: "pull" | "switch-tab" = "pull") => {
     let normRange = range.trim() || DEFAULT_RANGE;
     try {
       normRange = formatRect(parseA1Range(normRange));
@@ -142,19 +142,20 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
       // Let the host's apply() report the invalid range error.
     }
     if (doc.window.tab === tab && doc.window.range === normRange) {
-      if (!busy) window.mirador.run("pull");
+      if (!busy) window.mirador.run(task);
       return;
     }
-    pendingPullRef.current = { kind: "window", tab, range: normRange };
+    pendingPullRef.current = { kind: "window", tab, range: normRange, task };
     if (busy) window.mirador.stopTask();
     window.mirador.apply({ op: "window", tab, range: normRange });
   };
 
-  const loadWholeSheet = (tabName?: string | null) => {
+  const loadWholeSheet = (tabName?: string | null, forceFresh = false) => {
     const targetTab = tabName ?? doc.snapshot?.tab ?? doc.window.tab;
     const fullRange = wholeRangeForTab(doc.snapshot?.tabs ?? [], targetTab);
+    const switching = Boolean(tabName && doc.snapshot && tabName !== doc.snapshot.tab);
     setRangeInput(fullRange);
-    applyWindowAndPull(targetTab, fullRange);
+    applyWindowAndPull(targetTab, fullRange, switching && !forceFresh ? "switch-tab" : "pull");
   };
 
   const loadedIsPartial = Boolean(

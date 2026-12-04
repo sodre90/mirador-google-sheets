@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AppAuthor, AppTaskContext } from "../mirador/api.ts";
-import { pull, push, signInTask, undoSend } from "../host/tasks.ts";
+import { clearTaskCaches, pull, push, signInTask, switchTab, undoSend } from "../host/tasks.ts";
 import { newDocument, type GoogleSheet } from "../shared/document.ts";
 import { applyOperation } from "../shared/operations.ts";
 import { fakeGcloud, fakeSheets, type FakeSheets } from "./fake-sheets.ts";
@@ -18,6 +18,7 @@ const origEnv = {
 };
 
 afterEach(() => {
+  clearTaskCaches();
   activeFake?.stop();
   activeFake = null;
   if (origEnv.api === undefined) delete process.env.GOOGLE_SHEETS_API_URL;
@@ -159,5 +160,114 @@ describe("host tasks (pull, push, sign-in)", () => {
     expect(undone.getDoc().lastSend).toBeNull();
     expect(activeFake.batches).toHaveLength(2);
     expect(JSON.stringify(activeFake.batches[1]!.requests)).toContain('"numberValue":10.5');
+  });
+
+  test("switchTab reuses cached auth/metadata on first visit, hits snapshot cache on revisit, and refreshes on 401 or pull", async () => {
+    const gc = fakeGcloud(["ana@example.com"]);
+    const resp = sampleGoogleResponse();
+    resp.sheets!.push({
+      properties: { sheetId: 99, title: "Summary", gridProperties: { rowCount: 50, columnCount: 10 } },
+      data: [
+        {
+          startRow: 0,
+          startColumn: 0,
+          rowData: [{ values: [{ userEnteredValue: { stringValue: "Q4 Summary" }, formattedValue: "Q4 Summary" }] }],
+        },
+      ],
+    });
+    activeFake = fakeSheets(resp, ["ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+
+    const gcloudCalls = () =>
+      readFileSync(join(gc.folder, "calls.log"), "utf8")
+        .split("\n")
+        .filter(Boolean);
+
+    let doc = newDocument();
+    doc = applyOperation(
+      doc,
+      { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit", range: "A1:Z100" },
+      agent,
+    ).document;
+    const p1 = runContext(doc, agent);
+    await pull.run(p1.ctx);
+    doc = p1.getDoc();
+    expect(doc.snapshot?.tab).toBe("Budget");
+    const callsAfterPull = gcloudCalls().length;
+    const reqsAfterPull = activeFake.requests.length;
+    expect(reqsAfterPull).toBe(2); // metadata + grid
+
+    // Switch to Summary for the first time: 0 gcloud spawns, 1 HTTP request (grid only, reusing cached metadata & token).
+    doc = applyOperation(doc, { op: "window", tab: "Summary", range: "A1:J50" }, you).document;
+    const s1 = runContext(doc, you);
+    await switchTab.run(s1.ctx);
+    doc = s1.getDoc();
+    expect(doc.snapshot?.tab).toBe("Summary");
+    expect(doc.snapshot?.cells["A1"]?.formatted).toBe("Q4 Summary");
+    expect(gcloudCalls().length).toBe(callsAfterPull);
+    expect(activeFake.requests.length).toBe(reqsAfterPull + 1);
+
+    // Switch back to Budget: 0 gcloud spawns AND 0 HTTP requests (served from tab snapshot cache!).
+    doc = applyOperation(doc, { op: "window", tab: "Budget", range: "A1:Z100" }, you).document;
+    const s2 = runContext(doc, you);
+    await switchTab.run(s2.ctx);
+    doc = s2.getDoc();
+    expect(doc.snapshot?.tab).toBe("Budget");
+    expect(doc.snapshot?.cells["A2"]?.formatted).toBe("Apples");
+    expect(gcloudCalls().length).toBe(callsAfterPull);
+    expect(activeFake.requests.length).toBe(reqsAfterPull + 1);
+
+    // Explicit pull (Read again) invalidates cached tabs and fetches fresh data.
+    const edited = structuredClone(resp);
+    edited.sheets![1]!.data![0]!.rowData![0]!.values![0]!.formattedValue = "Updated Summary";
+    activeFake.spreadsheet = edited;
+    const p2 = runContext(doc, you);
+    await pull.run(p2.ctx);
+    doc = p2.getDoc();
+
+    // Switching to Summary after explicit pull must fetch the updated Summary (cache was cleared by pull),
+    // and recovers automatically if the cached access token triggers HTTP 401.
+    activeFake.expireNextToken = "token-for-ana@example.com";
+    const callsBefore401 = gcloudCalls().length;
+    doc = applyOperation(doc, { op: "window", tab: "Summary", range: "A1:J50" }, you).document;
+    const s3 = runContext(doc, you);
+    await switchTab.run(s3.ctx);
+    doc = s3.getDoc();
+    expect(doc.snapshot?.cells["A1"]?.formatted).toBe("Updated Summary");
+    // Refreshing after 401 should spawn print-access-token once.
+    expect(gcloudCalls().slice(callsBefore401)).toEqual(["auth print-access-token ana@example.com"]);
+  });
+
+  test("push invalidates tab snapshot cache for sent tabs", async () => {
+    const gc = fakeGcloud(["ana@example.com"]);
+    const resp = sampleGoogleResponse();
+    activeFake = fakeSheets(resp, ["ana@example.com"]);
+    process.env.GOOGLE_SHEETS_API_URL = activeFake.url;
+    process.env.GOOGLE_SHEETS_GCLOUD = gc.program;
+
+    let doc = newDocument();
+    doc = applyOperation(
+      doc,
+      { op: "link", url: "https://docs.google.com/spreadsheets/d/1testSpreadsheetIdForMiradorSheets/edit", range: "A1:Z100" },
+      agent,
+    ).document;
+    const p1 = runContext(doc, agent);
+    await pull.run(p1.ctx);
+    doc = p1.getDoc();
+
+    doc = applyOperation(doc, { op: "set", cell: "B2", value: 99 }, agent).document;
+    doc = applyOperation(doc, { op: "approveAll" }, you).document;
+
+    // Simulate Google Sheets applying the update on the server.
+    const pushed = runContext(doc, you);
+    await push.run(pushed.ctx);
+    expect(activeFake.batches).toHaveLength(1);
+    const reqsAfterPush = activeFake.requests.length;
+
+    // Verify follow-up read refreshed the cache and did not keep pre-push snapshot stale.
+    const s = runContext(pushed.getDoc(), you);
+    await switchTab.run(s.ctx);
+    expect(activeFake.requests.length).toBe(reqsAfterPush);
   });
 });

@@ -7,9 +7,12 @@ export interface FakeSheets {
   url: string;
   batches: { requests: unknown[] }[];
   tokens: string[];
+  requests: { method: string; pathname: string; search: string }[];
   readers: Set<string>;
   spreadsheet: GoogleSpreadsheetResponse;
   readsLeft: number | null;
+  /** When set, the next request bearing this token gets HTTP 401 once (simulating an expired cached token). */
+  expireNextToken: string | null;
   stop(): void;
 }
 
@@ -19,9 +22,11 @@ export function fakeSheets(spreadsheet: GoogleSpreadsheetResponse, readers: stri
     url: "",
     batches: [],
     tokens: [],
+    requests: [],
     readers: new Set(readers),
     spreadsheet,
     readsLeft: null,
+    expireNextToken: null,
     stop: () => server.stop(true),
   };
 
@@ -30,14 +35,25 @@ export function fakeSheets(spreadsheet: GoogleSpreadsheetResponse, readers: stri
     async fetch(request) {
       const token = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
       fake.tokens.push(token);
+      const url = new URL(request.url);
+      fake.requests.push({ method: request.method, pathname: url.pathname, search: url.search });
+      if (fake.expireNextToken && token === fake.expireNextToken) {
+        fake.expireNextToken = null;
+        return Response.json({ error: { message: "Request had invalid authentication credentials." } }, { status: 401 });
+      }
       const account = token.replace(/^token-for-/, "");
       if (!fake.readers.has(account)) {
         return Response.json({ error: { message: "The caller does not have permission" } }, { status: 403 });
       }
-      const url = new URL(request.url);
       if (request.method === "GET" && url.pathname.startsWith("/v4/spreadsheets/")) {
         if (fake.readsLeft !== null && fake.readsLeft-- <= 0) {
           return Response.json({ error: { message: "Backend Error" } }, { status: 500 });
+        }
+        const ranges = url.searchParams.get("ranges");
+        if (ranges && ranges.includes("!") && fake.spreadsheet.sheets) {
+          const rawTab = ranges.split("!")[0]!.replace(/^'|'$/g, "").replace(/''/g, "'");
+          const match = fake.spreadsheet.sheets.find((s) => s.properties.title === rawTab);
+          if (match) return Response.json({ ...fake.spreadsheet, sheets: [match] });
         }
         return Response.json(fake.spreadsheet);
       }
@@ -60,11 +76,13 @@ export function fakeGcloud(accounts: string[]) {
   writeFileSync(join(folder, "accounts"), accounts.map((a) => `${a}\n`).join(""));
   writeFileSync(join(folder, "expired"), "");
   writeFileSync(join(folder, "next-sign-in"), "");
+  writeFileSync(join(folder, "calls.log"), "");
   const program = join(folder, "gcloud");
   writeFileSync(
     program,
     `#!/bin/sh
 dir='${folder}'
+echo "$*" >> "$dir/calls.log"
 case "$1 $2" in
   "auth list") cat "$dir/accounts" ;;
   "auth print-access-token")

@@ -187,10 +187,14 @@ function parseDisplayStyle(eff?: GoogleCellFormat, user?: GoogleCellFormat): Cel
   if (src.textFormat?.underline) out.underline = true;
   if (src.textFormat?.strikethrough) out.strikethrough = true;
   if (src.textFormat?.fontSize && src.textFormat.fontSize !== 10) out.fontSize = src.textFormat.fontSize;
-  if (src.wrapStrategy === "WRAP" || src.wrapStrategy === "CLIP" || src.wrapStrategy === "OVERFLOW_CELL") {
+  if (src.wrapStrategy === "WRAP" || src.wrapStrategy === "CLIP") {
     out.wrap = src.wrapStrategy;
   }
-  if (src.horizontalAlignment === "LEFT" || src.horizontalAlignment === "CENTER" || src.horizontalAlignment === "RIGHT") {
+  if (
+    src.horizontalAlignment === "CENTER" ||
+    src.horizontalAlignment === "RIGHT" ||
+    (src.horizontalAlignment === "LEFT" && user?.horizontalAlignment === "LEFT")
+  ) {
     out.hAlign = src.horizontalAlignment;
   }
   if (src.verticalAlignment === "TOP" || src.verticalAlignment === "MIDDLE" || src.verticalAlignment === "BOTTOM") {
@@ -253,11 +257,12 @@ export function snapshotOf(
         const dvType = cell.dataValidation?.condition?.type;
         const hasDropdown = dvType === "ONE_OF_LIST" || dvType === "ONE_OF_RANGE";
         const formatted = cell.formattedValue ?? (input.kind === "empty" ? "" : input.kind === "formula" ? input.formula : String(input.value));
-        if (input.kind === "empty" && !note && !format && !display && !hasDropdown) continue;
+        const effectiveDisplay = input.kind === "empty" ? (display?.fill ? { fill: display.fill } : undefined) : display;
+        if (input.kind === "empty" && !note && !format && !effectiveDisplay && !hasDropdown) continue;
         const snap: CellSnapshot = { input, formatted };
         if (note) snap.note = note;
         if (format) snap.format = format;
-        if (display) snap.display = display;
+        if (effectiveDisplay) snap.display = effectiveDisplay;
         if (hasDropdown) snap.hasDropdown = true;
         cells[formatCell(startRow + r, startCol + c)] = snap;
       }
