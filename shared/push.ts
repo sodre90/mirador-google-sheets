@@ -6,9 +6,13 @@ import {
   formatCellValue,
   numberFormatsEqual,
   type CellFormat,
+  type CellSnapshot,
   type CellValue,
   type Change,
   type GoogleSheet,
+  type LastSend,
+  type SentCellUndo,
+  type SentRowUndo,
   type Snapshot,
 } from "./document.ts";
 import { baseCellAt, projectGrid, rowOriginKey, type RowOrigin } from "./grid.ts";
@@ -17,6 +21,14 @@ export interface PushPlan {
   requests: unknown[];
   sent: string[];
   problems: Record<string, string>;
+  lastSend: LastSend | null;
+}
+
+export interface UndoSendPlan {
+  requests: unknown[];
+  restoredCells: number;
+  restoredRowOps: number;
+  skipped: string[];
 }
 
 function toExtendedValue(v: CellValue): GoogleExtendedValue {
@@ -34,11 +46,56 @@ function toExtendedValue(v: CellValue): GoogleExtendedValue {
   }
 }
 
+function formatToUpdateCellsPayload(fmt: CellFormat): { userEnteredFormat: Record<string, unknown>; fields: string[] } {
+  const cellFormat: Record<string, unknown> = {};
+  const fields: string[] = [];
+
+  const textFormat: Record<string, unknown> = {};
+  if (fmt.bold !== undefined) {
+    textFormat.bold = fmt.bold;
+    fields.push("userEnteredFormat.textFormat.bold");
+  }
+  if (fmt.italic !== undefined) {
+    textFormat.italic = fmt.italic;
+    fields.push("userEnteredFormat.textFormat.italic");
+  }
+  if (Object.keys(textFormat).length > 0) cellFormat.textFormat = textFormat;
+
+  if (fmt.numberFormat !== undefined) {
+    if (fmt.numberFormat === null) {
+      cellFormat.numberFormat = { type: "NUMBER_FORMAT_TYPE_UNSPECIFIED" };
+    } else {
+      cellFormat.numberFormat = fmt.numberFormat;
+    }
+    fields.push("userEnteredFormat.numberFormat");
+  }
+
+  if (fmt.fill !== undefined) {
+    if (fmt.fill === null) {
+      cellFormat.backgroundColorStyle = { rgbColor: { red: 1, green: 1, blue: 1 } };
+    } else {
+      cellFormat.backgroundColorStyle = { rgbColor: hexToRgb(fmt.fill) };
+    }
+    fields.push("userEnteredFormat.backgroundColorStyle");
+  }
+
+  return { userEnteredFormat: cellFormat, fields };
+}
+
 function rowValuesAtBase(snapshot: Snapshot, baseRow: number): Record<string, CellValue> {
   const out: Record<string, CellValue> = {};
   for (const [addr, cell] of Object.entries(snapshot.cells)) {
     const p = parseCell(addr);
     if (p.row === baseRow && cell.input.kind !== "empty") out[addr] = cell.input;
+  }
+  return out;
+}
+
+function rowSnapshotsAtBase(snapshot: Snapshot, baseRow: number): Record<number, CellSnapshot> {
+  const out: Record<number, CellSnapshot> = {};
+  for (const [addr, cell] of Object.entries(snapshot.cells)) {
+    const p = parseCell(addr);
+    if (p.row === baseRow) out[p.col] = structuredClone(cell);
   }
   return out;
 }
@@ -55,6 +112,7 @@ function formatDiffers(expected: CellFormat, actual: CellFormat): string | null 
  * Verifies every approved change against a freshly pulled snapshot, keeps conflicted changes pending with a note,
  * and compiles all safe approved changes into one ordered `spreadsheets.batchUpdate` request list:
  * row inserts/deletes first, then `updateCells` for values, notes, and formats.
+ * Also captures a `LastSend` record so the user can undo the send if nobody changed those cells since.
  */
 export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
   const snapshot = document.snapshot;
@@ -193,6 +251,7 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
   // Phase 3: simulate the exact subset of row ops being sent so every updateCells uses exact post-row-op coordinates.
   const requests: unknown[] = [];
   const sent: string[] = [];
+  const rowOpsUndo: SentRowUndo[] = [];
 
   const simCount = Math.max(grid.activeRows.length + 10, fresh.range.endRow + 10);
   const liveRows: RowOrigin[] = [];
@@ -221,20 +280,25 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
           inheritFromBefore: insertIdx > 0,
         },
       });
+      rowOpsUndo.push({ kind: "insertRows", startIndex: insertIdx, count: c.count });
       sent.push(c.id);
     } else if (c.kind === "deleteRows") {
       const baseRows = grid.deleteTargets.get(c.id) ?? [];
       if (baseRows.length === 0) continue;
       const liveIndices = baseRows
-        .map((br) => liveRows.findIndex((o) => o.kind === "base" && o.baseRow === br))
-        .filter((i) => i !== -1)
-        .sort((a, b) => a - b);
-      // Group contiguous ranges and delete from bottom to top so indices don't shift mid-delete.
-      const runs: Array<{ start: number; end: number }> = [];
-      for (const idx of liveIndices) {
+        .map((br) => ({ baseRow: br, liveIdx: liveRows.findIndex((o) => o.kind === "base" && o.baseRow === br) }))
+        .filter((x) => x.liveIdx !== -1)
+        .sort((a, b) => a.liveIdx - b.liveIdx);
+
+      const runs: Array<{ start: number; end: number; baseRows: number[] }> = [];
+      for (const item of liveIndices) {
         const last = runs[runs.length - 1];
-        if (last && idx === last.end) last.end = idx + 1;
-        else runs.push({ start: idx, end: idx + 1 });
+        if (last && item.liveIdx === last.end) {
+          last.end = item.liveIdx + 1;
+          last.baseRows.push(item.baseRow);
+        } else {
+          runs.push({ start: item.liveIdx, end: item.liveIdx + 1, baseRows: [item.baseRow] });
+        }
       }
       for (const run of runs.reverse()) {
         liveRows.splice(run.start, run.end - run.start);
@@ -247,6 +311,12 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
               endIndex: run.end,
             },
           },
+        });
+        rowOpsUndo.push({
+          kind: "deleteRows",
+          startIndex: run.start,
+          count: run.end - run.start,
+          deletedRows: run.baseRows.map((br) => rowSnapshotsAtBase(fresh, br)),
         });
       }
       sent.push(c.id);
@@ -263,15 +333,43 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
     return mapped !== undefined ? mapped : virtualRow;
   };
 
+  // Track overwritten cell state keyed by "row:col" (post-row-op coordinates) for Undo last send.
+  const undoCellMap = new Map<string, SentCellUndo>();
+  const undoEntryFor = (postRow: number, col: number): SentCellUndo => {
+    const key = `${postRow}:${col}`;
+    let entry = undoCellMap.get(key);
+    if (!entry) {
+      entry = { row: postRow, col };
+      undoCellMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  const preSendCellAtVirtual = (virtualRow: number, col: number): CellSnapshot | null => {
+    const origin = grid.activeRows[virtualRow];
+    if (!origin || origin.kind !== "base") return null;
+    return baseCellAt(fresh, origin.baseRow, col);
+  };
+
   for (const c of eligibleCellChanges) {
     if (c.kind === "set") {
       const rect = parseA1Range(c.range);
-      // Emit row-by-row (or merged contiguous rows) using exact post-row-op indices.
       for (let r = rect.startRow; r < rect.endRow; r++) {
-        const rowValues = c.values[r - rect.startRow]!.map((v) => ({ userEnteredValue: toExtendedValue(v) }));
+        const postRow = targetRowFor(r);
+        const rowValues = c.values[r - rect.startRow]!.map((v, colOffset) => {
+          const col = rect.startCol + colOffset;
+          const entry = undoEntryFor(postRow, col);
+          if (!entry.value) {
+            const pre = preSendCellAtVirtual(r, col)?.input ?? EMPTY_VALUE;
+            entry.value = { before: pre, after: v };
+          } else {
+            entry.value.after = v;
+          }
+          return { userEnteredValue: toExtendedValue(v) };
+        });
         requests.push({
           updateCells: {
-            start: { sheetId: fresh.sheetId, rowIndex: targetRowFor(r), columnIndex: rect.startCol },
+            start: { sheetId: fresh.sheetId, rowIndex: postRow, columnIndex: rect.startCol },
             rows: [{ values: rowValues }],
             fields: "userEnteredValue",
           },
@@ -282,10 +380,21 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
       const rect = parseA1Range(c.range);
       const colCount = rect.endCol - rect.startCol;
       for (let r = rect.startRow; r < rect.endRow; r++) {
-        const rowValues = Array.from({ length: colCount }, () => ({ userEnteredValue: {} }));
+        const postRow = targetRowFor(r);
+        const rowValues = Array.from({ length: colCount }, (_, colOffset) => {
+          const col = rect.startCol + colOffset;
+          const entry = undoEntryFor(postRow, col);
+          if (!entry.value) {
+            const pre = preSendCellAtVirtual(r, col)?.input ?? EMPTY_VALUE;
+            entry.value = { before: pre, after: EMPTY_VALUE };
+          } else {
+            entry.value.after = EMPTY_VALUE;
+          }
+          return { userEnteredValue: {} };
+        });
         requests.push({
           updateCells: {
-            start: { sheetId: fresh.sheetId, rowIndex: targetRowFor(r), columnIndex: rect.startCol },
+            start: { sheetId: fresh.sheetId, rowIndex: postRow, columnIndex: rect.startCol },
             rows: [{ values: rowValues }],
             fields: "userEnteredValue",
           },
@@ -294,9 +403,17 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
       sent.push(c.id);
     } else if (c.kind === "note") {
       const p = parseCell(c.cell);
+      const postRow = targetRowFor(p.row);
+      const entry = undoEntryFor(postRow, p.col);
+      if (!entry.note) {
+        const pre = preSendCellAtVirtual(p.row, p.col)?.note ?? null;
+        entry.note = { before: pre, after: c.note };
+      } else {
+        entry.note.after = c.note;
+      }
       requests.push({
         updateCells: {
-          start: { sheetId: fresh.sheetId, rowIndex: targetRowFor(p.row), columnIndex: p.col },
+          start: { sheetId: fresh.sheetId, rowIndex: postRow, columnIndex: p.col },
           rows: [{ values: [{ note: c.note ?? "" }] }],
           fields: "note",
         },
@@ -305,45 +422,38 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
     } else if (c.kind === "format") {
       const rect = parseA1Range(c.range);
       const colCount = rect.endCol - rect.startCol;
-      const cellFormat: Record<string, unknown> = {};
-      const fieldPaths: string[] = [];
-
-      const textFormat: Record<string, unknown> = {};
-      if (c.format.bold !== undefined) {
-        textFormat.bold = c.format.bold;
-        fieldPaths.push("userEnteredFormat.textFormat.bold");
-      }
-      if (c.format.italic !== undefined) {
-        textFormat.italic = c.format.italic;
-        fieldPaths.push("userEnteredFormat.textFormat.italic");
-      }
-      if (Object.keys(textFormat).length > 0) cellFormat.textFormat = textFormat;
-
-      if (c.format.numberFormat !== undefined) {
-        if (c.format.numberFormat === null) {
-          cellFormat.numberFormat = { type: "NUMBER_FORMAT_TYPE_UNSPECIFIED" };
-        } else {
-          cellFormat.numberFormat = c.format.numberFormat;
-        }
-        fieldPaths.push("userEnteredFormat.numberFormat");
-      }
-
-      if (c.format.fill !== undefined) {
-        if (c.format.fill === null) {
-          cellFormat.backgroundColorStyle = { rgbColor: { red: 1, green: 1, blue: 1 } };
-        } else {
-          cellFormat.backgroundColorStyle = { rgbColor: hexToRgb(c.format.fill) };
-        }
-        fieldPaths.push("userEnteredFormat.backgroundColorStyle");
-      }
+      const { userEnteredFormat, fields } = formatToUpdateCellsPayload(c.format);
 
       for (let r = rect.startRow; r < rect.endRow; r++) {
-        const rowValues = Array.from({ length: colCount }, () => ({ userEnteredFormat: cellFormat }));
+        const postRow = targetRowFor(r);
+        for (let colOffset = 0; colOffset < colCount; colOffset++) {
+          const col = rect.startCol + colOffset;
+          const entry = undoEntryFor(postRow, col);
+          const preFmt = preSendCellAtVirtual(r, col)?.format ?? {};
+          if (!entry.format) entry.format = { before: {}, after: {} };
+          if (c.format.bold !== undefined) {
+            if (entry.format.before.bold === undefined) entry.format.before.bold = Boolean(preFmt.bold);
+            entry.format.after.bold = c.format.bold;
+          }
+          if (c.format.italic !== undefined) {
+            if (entry.format.before.italic === undefined) entry.format.before.italic = Boolean(preFmt.italic);
+            entry.format.after.italic = c.format.italic;
+          }
+          if (c.format.numberFormat !== undefined) {
+            if (entry.format.before.numberFormat === undefined) entry.format.before.numberFormat = preFmt.numberFormat ?? null;
+            entry.format.after.numberFormat = c.format.numberFormat;
+          }
+          if (c.format.fill !== undefined) {
+            if (entry.format.before.fill === undefined) entry.format.before.fill = preFmt.fill ?? null;
+            entry.format.after.fill = c.format.fill;
+          }
+        }
+        const rowValues = Array.from({ length: colCount }, () => ({ userEnteredFormat }));
         requests.push({
           updateCells: {
-            start: { sheetId: fresh.sheetId, rowIndex: targetRowFor(r), columnIndex: rect.startCol },
+            start: { sheetId: fresh.sheetId, rowIndex: postRow, columnIndex: rect.startCol },
             rows: [{ values: rowValues }],
-            fields: fieldPaths.join(","),
+            fields: fields.join(","),
           },
         });
       }
@@ -351,5 +461,194 @@ export function planPush(document: GoogleSheet, fresh: Snapshot): PushPlan {
     }
   }
 
-  return { requests, sent, problems };
+  const lastSend: LastSend | null =
+    sent.length > 0
+      ? {
+          sentAt: Date.now(),
+          sheetId: fresh.sheetId,
+          tab: fresh.tab,
+          count: sent.length,
+          summary: `${sent.length} change${sent.length === 1 ? "" : "s"} on ${fresh.tab}`,
+          cells: [...undoCellMap.values()],
+          rowOps: rowOpsUndo,
+        }
+      : null;
+
+  return { requests, sent, problems, lastSend };
+}
+
+/**
+ * Builds the `spreadsheets.batchUpdate` requests to undo `lastSend`, checking every touched cell (and any inserted
+ * rows) against `fresh` so nothing a collaborator edited since the send is overwritten.
+ */
+export function planUndoSend(lastSend: LastSend, fresh: Snapshot): UndoSendPlan {
+  if (fresh.tab !== lastSend.tab) {
+    throw new Error(`Switch back to tab "${lastSend.tab}" before undoing the last send.`);
+  }
+
+  const skipped: string[] = [];
+  const requests: unknown[] = [];
+
+  // Identify post-send row ranges that were inserted by lastSend (if we delete them back, we first verify nobody else edited them).
+  const insertedRowSet = new Set<number>();
+  for (const ro of lastSend.rowOps) {
+    if (ro.kind === "insertRows") {
+      for (let r = ro.startIndex; r < ro.startIndex + ro.count; r++) insertedRowSet.add(r);
+    }
+  }
+
+  // Verify every cell recorded in lastSend still matches what we sent.
+  const safeCells: SentCellUndo[] = [];
+  const cellByKey = new Map<string, SentCellUndo>();
+  for (const cell of lastSend.cells) {
+    cellByKey.set(`${cell.row}:${cell.col}`, cell);
+    const addr = formatCell(cell.row, cell.col);
+    const actual = baseCellAt(fresh, cell.row, cell.col);
+    let conflict: string | null = null;
+
+    if (cell.value) {
+      const actualVal = actual?.input ?? EMPTY_VALUE;
+      if (!cellValuesEqual(actualVal, cell.value.after)) {
+        conflict = `${addr} changed since the send (now "${formatCellValue(actualVal) || "(empty)"}")`;
+      }
+    }
+    if (!conflict && cell.note) {
+      const actualNote = actual?.note ?? null;
+      if (actualNote !== cell.note.after) {
+        conflict = `note on ${addr} changed since the send`;
+      }
+    }
+    if (!conflict && cell.format) {
+      const diff = formatDiffers(cell.format.after, actual?.format ?? {});
+      if (diff) conflict = `${addr} ${diff} since the send`;
+    }
+
+    if (conflict) skipped.push(conflict);
+    else safeCells.push(cell);
+  }
+
+  // Also check that no collaborator added unexpected content into any newly inserted rows before deleting them back.
+  let rowOpsBlocked = false;
+  if (lastSend.rowOps.length > 0) {
+    if (skipped.length > 0) {
+      rowOpsBlocked = true;
+    } else {
+      for (const r of insertedRowSet) {
+        for (const [addr, snap] of Object.entries(fresh.cells)) {
+          const p = parseCell(addr);
+          if (p.row !== r) continue;
+          const recorded = cellByKey.get(`${p.row}:${p.col}`);
+          if (!recorded && (snap.input.kind !== "empty" || snap.note)) {
+            skipped.push(`inserted row ${r + 1} gained new content in ${addr} since the send`);
+            rowOpsBlocked = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Emit updateCells restoring non-conflicting cells (skip cells inside inserted rows that are about to be deleted).
+  let restoredCells = 0;
+  for (const cell of safeCells) {
+    if (!rowOpsBlocked && insertedRowSet.has(cell.row)) continue;
+
+    const cellData: Record<string, unknown> = {};
+    const fields: string[] = [];
+
+    if (cell.value) {
+      cellData.userEnteredValue = toExtendedValue(cell.value.before);
+      fields.push("userEnteredValue");
+    }
+    if (cell.note) {
+      cellData.note = cell.note.before ?? "";
+      fields.push("note");
+    }
+    if (cell.format) {
+      const { userEnteredFormat, fields: fmtFields } = formatToUpdateCellsPayload(cell.format.before);
+      if (fmtFields.length > 0) {
+        cellData.userEnteredFormat = userEnteredFormat;
+        fields.push(...fmtFields);
+      }
+    }
+
+    if (fields.length > 0) {
+      requests.push({
+        updateCells: {
+          start: { sheetId: lastSend.sheetId, rowIndex: cell.row, columnIndex: cell.col },
+          rows: [{ values: [cellData] }],
+          fields: fields.join(","),
+        },
+      });
+      restoredCells++;
+    }
+  }
+
+  // Undo row operations in reverse order when no cell/row conflict blocks them.
+  let restoredRowOps = 0;
+  if (!rowOpsBlocked) {
+    for (const ro of [...lastSend.rowOps].reverse()) {
+      if (ro.kind === "insertRows") {
+        requests.push({
+          deleteDimension: {
+            range: {
+              sheetId: lastSend.sheetId,
+              dimension: "ROWS",
+              startIndex: ro.startIndex,
+              endIndex: ro.startIndex + ro.count,
+            },
+          },
+        });
+        restoredRowOps++;
+      } else if (ro.kind === "deleteRows") {
+        requests.push({
+          insertDimension: {
+            range: {
+              sheetId: lastSend.sheetId,
+              dimension: "ROWS",
+              startIndex: ro.startIndex,
+              endIndex: ro.startIndex + ro.count,
+            },
+            inheritFromBefore: ro.startIndex > 0,
+          },
+        });
+        // Restore every saved cell (value, note, format) on the re-inserted rows.
+        const savedRows = ro.deletedRows ?? [];
+        for (let rOffset = 0; rOffset < savedRows.length; rOffset++) {
+          const rowCells = savedRows[rOffset]!;
+          for (const [colStr, snap] of Object.entries(rowCells)) {
+            const col = Number(colStr);
+            const cellData: Record<string, unknown> = {};
+            const fields: string[] = [];
+            if (snap.input.kind !== "empty") {
+              cellData.userEnteredValue = toExtendedValue(snap.input);
+              fields.push("userEnteredValue");
+            }
+            if (snap.note) {
+              cellData.note = snap.note;
+              fields.push("note");
+            }
+            if (snap.format) {
+              const { userEnteredFormat, fields: fmtFields } = formatToUpdateCellsPayload(snap.format);
+              if (fmtFields.length > 0) {
+                cellData.userEnteredFormat = userEnteredFormat;
+                fields.push(...fmtFields);
+              }
+            }
+            if (fields.length > 0) {
+              requests.push({
+                updateCells: {
+                  start: { sheetId: lastSend.sheetId, rowIndex: ro.startIndex + rOffset, columnIndex: col },
+                  rows: [{ values: [cellData] }],
+                  fields: fields.join(","),
+                },
+              });
+            }
+          }
+        }
+        restoredRowOps++;
+      }
+    }
+  }
+
+  return { requests, restoredCells, restoredRowOps, skipped };
 }

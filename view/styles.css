@@ -612,3 +612,119 @@ textarea {
   border-color: light-dark(#188038, #81c995);
   color: light-dark(#137333, #81c995);
 }
+
+.undo-send-btn {
+  font-size: 12px;
+}
+
+/* Narrow / phone layout: edge-to-edge grid, slim bottom bar with counts and Send, To send list as a sheet. */
+.sidebar.narrow {
+  position: fixed;
+  inset: auto 0 0 0;
+  z-index: 20;
+  border-left: none;
+  border-top: 1px solid light-dark(#dadce0, #3c4043);
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.14);
+}
+
+.sidebar.narrow.sheet-open {
+  max-height: 58vh;
+  border-top-left-radius: 14px;
+  border-top-right-radius: 14px;
+}
+
+.slim-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: light-dark(#fff, #202124);
+}
+
+.slim-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  font-weight: 500;
+}
+
+.approved-mini {
+  font-size: 12px;
+  color: light-dark(#137333, #81c995);
+  font-weight: 600;
+}
+
+.sheet-handle {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  padding: 8px 0 4px;
+  border: none;
+  border-radius: 14px 14px 0 0;
+  background: transparent;
+}
+
+.handle-bar {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: light-dark(#c4c7c5, #5f6368);
+}
+
+@media (max-width: 680px) {
+  .workspace {
+    grid-template-columns: 1fr;
+    padding-bottom: 52px;
+  }
+}
+
+@media (max-width: 600px) {
+  .app header {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .account-pill,
+  .desktop-only {
+    display: none;
+  }
+
+  .toolbar {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+
+  .formula-group {
+    min-width: 100%;
+  }
+
+  .format-group {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    width: 100%;
+    padding-bottom: 2px;
+  }
+
+  .sheet-grid thead th,
+  .sheet-grid td.cell {
+    min-width: 80px;
+  }
+}
+
+@media (pointer: coarse) {
+  button,
+  select {
+    min-height: 36px;
+  }
+
+  .card-actions button,
+  .slim-bar button {
+    min-height: 40px;
+  }
+}
+

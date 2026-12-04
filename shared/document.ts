@@ -115,6 +115,35 @@ export interface DeleteRowsChange extends ChangeBase {
 
 export type Change = SetChange | ClearChange | NoteChange | FormatChange | InsertRowsChange | DeleteRowsChange;
 
+export interface SentCellUndo {
+  /** 0-based post-send row index in `tab`. */
+  row: number;
+  /** 0-based column index in `tab`. */
+  col: number;
+  value?: { before: CellValue; after: CellValue };
+  note?: { before: string | null; after: string | null };
+  format?: { before: CellFormat; after: CellFormat };
+}
+
+export interface SentRowUndo {
+  kind: "insertRows" | "deleteRows";
+  /** 0-based start row index when the row op ran in the batch. */
+  startIndex: number;
+  count: number;
+  /** Saved cells for each deleted row (col -> snapshot) so undo can re-insert and restore them. */
+  deletedRows?: Array<Record<number, CellSnapshot>>;
+}
+
+export interface LastSend {
+  sentAt: number;
+  sheetId: number;
+  tab: string;
+  count: number;
+  summary: string;
+  cells: SentCellUndo[];
+  rowOps: SentRowUndo[];
+}
+
 export interface GoogleSheet {
   version: 1;
   url: string | null;
@@ -122,6 +151,7 @@ export interface GoogleSheet {
   window: SheetWindow;
   snapshot: Snapshot | null;
   changes: Change[];
+  lastSend?: LastSend | null;
   nextId: number;
 }
 
@@ -133,6 +163,7 @@ export function newDocument(): GoogleSheet {
     window: { tab: null, range: DEFAULT_RANGE },
     snapshot: null,
     changes: [],
+    lastSend: null,
     nextId: 1,
   };
 }

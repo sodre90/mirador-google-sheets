@@ -16,6 +16,19 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [selectedCell, setSelectedCell] = useState("A1");
   const [activeChangeId, setActiveChangeId] = useState<string | null>(null);
+  const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches);
+  const [sheetOpen, setSheetOpen] = useState(false);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 680px)");
+    const update = () => {
+      setNarrow(mq.matches);
+      if (!mq.matches) setSheetOpen(false);
+    };
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
 
   useEffect(() => {
     setUrlInput(doc.url ?? "");
@@ -113,7 +126,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
               </select>
               <input
                 aria-label="Window range"
-                className="range-input"
+                className="range-input desktop-only"
                 value={rangeInput}
                 disabled={busy}
                 onChange={(e) => setRangeInput(e.target.value)}
@@ -124,7 +137,12 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                   }
                 }}
               />
-              <button type="button" disabled={busy} onClick={() => applyWindowAndPull(doc.snapshot?.tab ?? null, rangeInput)}>
+              <button
+                type="button"
+                className="desktop-only"
+                disabled={busy}
+                onClick={() => applyWindowAndPull(doc.snapshot?.tab ?? null, rangeInput)}
+              >
                 Read again
               </button>
               <div className="menu-wrap">
@@ -158,6 +176,18 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                     >
                       Read again
                     </button>
+                    {doc.lastSend && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          window.mirador.run("undo-send");
+                        }}
+                      >
+                        Undo last send
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -272,8 +302,12 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
           />
           <Sidebar
             changes={doc.changes}
+            lastSend={doc.lastSend ?? null}
             activeChangeId={activeChangeId}
             busy={busy}
+            narrow={narrow}
+            sheetOpen={sheetOpen}
+            onToggleSheet={setSheetOpen}
             onSelectChange={(c: Change) => {
               setActiveChangeId(c.id);
               const cells = changeTouchedAddresses(c, doc);
@@ -287,6 +321,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             onApproveAll={() => window.mirador.apply({ op: "approveAll", approved: true })}
             onDrop={(id) => window.mirador.apply({ op: "drop", id })}
             onSend={() => window.mirador.run("push")}
+            onUndoSend={() => window.mirador.run("undo-send")}
           />
         </main>
       )}

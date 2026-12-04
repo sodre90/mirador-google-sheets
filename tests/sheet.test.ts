@@ -4,7 +4,7 @@ import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts
 import { newDocument, parseUserInput, type GoogleSheet, type Snapshot } from "../shared/document.ts";
 import { describeDocument } from "../shared/describe.ts";
 import { applyOperation, parseDocument } from "../shared/operations.ts";
-import { planPush } from "../shared/push.ts";
+import { planPush, planUndoSend } from "../shared/push.ts";
 
 const agent: AppAuthor = { kind: "agent", conversationId: "conv-1", turnSeq: 1 };
 const you: AppAuthor = { kind: "you" };
@@ -232,5 +232,71 @@ describe("Google Sheets document & operations", () => {
     expect(plan.problems["c1"]).toContain("B2 changed in Google Sheets");
     expect(plan.sent).toEqual(["c2"]);
     expect(plan.requests).toHaveLength(1);
+  });
+
+  test("planUndoSend restores overwritten values, notes, formats, and skips collaborator-edited cells", () => {
+    let doc = pulledDoc();
+    doc = applyOperation(doc, { op: "set", cell: "B2", value: 99 }, agent).document;
+    doc = applyOperation(doc, { op: "note", cell: "B4", note: "Revised note" }, agent).document;
+    doc = applyOperation(doc, { op: "format", range: "A2", bold: true, fill: "#fef7e0" }, agent).document;
+    doc = applyOperation(doc, { op: "approveAll" }, you).document;
+
+    const pushPlan = planPush(doc, doc.snapshot!);
+    expect(pushPlan.lastSend).not.toBeNull();
+
+    // Simulate post-send sheet state matching what we sent.
+    const postSend: Snapshot = structuredClone(doc.snapshot!);
+    postSend.cells["B2"] = { input: { kind: "number", value: 99 }, formatted: "$99.00" };
+    postSend.cells["B4"]!.note = "Revised note";
+    postSend.cells["A2"]!.format = { bold: true, fill: "#fef7e0" };
+
+    const undoAll = planUndoSend(pushPlan.lastSend!, postSend);
+    expect(undoAll.skipped).toHaveLength(0);
+    expect(undoAll.restoredCells).toBe(3);
+    const serialized = JSON.stringify(undoAll.requests);
+    expect(serialized).toContain('"numberValue":10.5');
+    expect(serialized).toContain('"note":"Auto-summed"');
+    expect(serialized).toContain('"bold":false');
+
+    // Now simulate a collaborator changing B2 after our send -> B2 skipped, B4 and A2 still restored.
+    const collaboratorEdited = structuredClone(postSend);
+    collaboratorEdited.cells["B2"] = { input: { kind: "number", value: 500 }, formatted: "$500.00" };
+    const partialUndo = planUndoSend(pushPlan.lastSend!, collaboratorEdited);
+    expect(partialUndo.skipped).toHaveLength(1);
+    expect(partialUndo.skipped[0]).toContain("B2 changed since the send");
+    expect(partialUndo.restoredCells).toBe(2);
+  });
+
+  test("planUndoSend reverses insertRows and deleteRows, and blocks if inserted row was edited by collaborator", () => {
+    let doc = pulledDoc();
+    doc = applyOperation(doc, { op: "deleteRows", startRow: 3, count: 1 }, agent).document; // deletes Oranges ($20.25)
+    doc = applyOperation(doc, { op: "approveAll" }, you).document;
+
+    const delPlan = planPush(doc, doc.snapshot!);
+    const undoDel = planUndoSend(delPlan.lastSend!, doc.snapshot!);
+    expect(undoDel.restoredRowOps).toBe(1);
+    expect(undoDel.requests[0]).toHaveProperty("insertDimension");
+    const restoreJson = JSON.stringify(undoDel.requests);
+    expect(restoreJson).toContain('"stringValue":"Oranges"');
+    expect(restoreJson).toContain('"numberValue":20.25');
+
+    // Now test insertRows undo + collaborator guard.
+    let doc2 = pulledDoc();
+    doc2 = applyOperation(doc2, { op: "insertRows", atRow: 3, count: 1 }, agent).document;
+    doc2 = applyOperation(doc2, { op: "approveAll" }, you).document;
+    const insPlan = planPush(doc2, doc2.snapshot!);
+    const cleanAfterInsert: Snapshot = structuredClone(doc2.snapshot!);
+    delete cleanAfterInsert.cells["A3"];
+    delete cleanAfterInsert.cells["B3"];
+    const undoIns = planUndoSend(insPlan.lastSend!, cleanAfterInsert);
+    expect(undoIns.restoredRowOps).toBe(1);
+    expect(undoIns.requests[0]).toHaveProperty("deleteDimension");
+
+    // Collaborator writes a value into inserted row 3 -> refuse to delete it!
+    const dirtyAfterInsert: Snapshot = structuredClone(cleanAfterInsert);
+    dirtyAfterInsert.cells["A3"] = { input: { kind: "string", value: "Collaborator data" }, formatted: "Collaborator data" };
+    const blocked = planUndoSend(insPlan.lastSend!, dirtyAfterInsert);
+    expect(blocked.restoredRowOps).toBe(0);
+    expect(blocked.skipped[0]).toContain("inserted row 3 gained new content");
   });
 });

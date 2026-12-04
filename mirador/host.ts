@@ -1,4 +1,4 @@
-import { pull, push, signInTask } from "../host/tasks.ts";
+import { pull, push, signInTask, undoSend } from "../host/tasks.ts";
 import { describeDocument } from "../shared/describe.ts";
 import { newDocument, type GoogleSheet } from "../shared/document.ts";
 import { applyOperation, parseDocument } from "../shared/operations.ts";
@@ -10,7 +10,7 @@ const host: AppHost<GoogleSheet> = {
   apply: applyOperation,
   describe: describeDocument,
   create: newDocument,
-  tasks: { pull, push, "sign-in": signInTask },
+  tasks: { pull, push, "undo-send": undoSend, "sign-in": signInTask },
 };
 
 export default host;

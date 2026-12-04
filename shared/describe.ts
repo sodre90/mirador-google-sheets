@@ -121,6 +121,10 @@ export function describeDocument(doc: GoogleSheet): string {
     }
   }
 
+  if (doc.lastSend) {
+    lines.push(`Last send: ${doc.lastSend.summary} (user can undo if unchanged in Google Sheets).`);
+  }
+
   lines.push("");
   lines.push("Operations (one per apply call):");
   lines.push('- { "op": "set", "cell": "B2", "value": 42 } or { "op": "set", "range": "A2:B3", "values": [["Apples", 10.5], ["Total", "=SUM(B2:B2)"]] }');

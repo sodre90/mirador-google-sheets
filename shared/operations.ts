@@ -61,6 +61,7 @@ export function parseDocument(text: string): GoogleSheet {
   }
   if (obj.snapshot && typeof obj.snapshot === "object") doc.snapshot = obj.snapshot;
   if (Array.isArray(obj.changes)) doc.changes = obj.changes;
+  if (obj.lastSend && typeof obj.lastSend === "object") doc.lastSend = obj.lastSend;
   if (typeof obj.nextId === "number" && Number.isInteger(obj.nextId) && obj.nextId >= 1) doc.nextId = obj.nextId;
   return doc;
 }
@@ -331,6 +332,7 @@ export function applyOperation(
         window: { tab: sameSheet ? tab : op.tab === undefined ? null : tab, range },
         snapshot: sameSheet ? document.snapshot : null,
         changes: sameSheet ? document.changes : [],
+        lastSend: sameSheet ? (document.lastSend ?? null) : null,
       };
       return { document: next, inverse, summary: `Linked Google Sheet (${next.window.tab ?? "first tab"} · ${next.window.range})` };
     }
@@ -368,13 +370,29 @@ export function applyOperation(
           if (problem) return { ...c, approved: false, problem };
           return c;
         });
+      const lastSend = op.lastSend !== undefined ? (op.lastSend as GoogleSheet["lastSend"]) : (document.lastSend ?? null);
       const next: GoogleSheet = {
         ...document,
         window: { tab: snapshot.tab, range: formatRect(snapshot.range) },
         snapshot,
         changes: remaining,
+        lastSend: sent.size > 0 ? lastSend : (document.lastSend ?? null),
       };
       return { document: next, inverse, summary: `Sent ${sent.size} change${sent.size === 1 ? "" : "s"} to Google Sheets` };
+    }
+
+    case "undoneSend": {
+      const snapshot = op.snapshot as Snapshot;
+      if (!snapshot || typeof snapshot !== "object" || typeof snapshot.tab !== "string") {
+        throw new Error("undoneSend requires a valid snapshot.");
+      }
+      const next: GoogleSheet = {
+        ...document,
+        window: { tab: snapshot.tab, range: formatRect(snapshot.range) },
+        snapshot,
+        lastSend: null,
+      };
+      return { document: next, inverse, summary: "Undid the last send to Google Sheets" };
     }
 
     case "set": {

@@ -286,3 +286,67 @@ test("expired sign-in shows Sign in button in view, and deleteRows + drop restor
   await expect(frame.locator("tr.row-deleted")).toHaveCount(0);
   await expect(frame.locator('[data-cell="A3"]')).toHaveText("Oranges");
 });
+
+test("user can undo the last send when nobody changed those cells since", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+
+  await tool(conv, "app_open", { app: "google-sheets", file: "undo.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 99 } });
+  await tool(conv, "apply", { op: { op: "note", cell: "B4", note: "Updated note" } });
+
+  const frame = view(page);
+  await frame.getByRole("button", { name: "Approve all" }).click();
+  await frame.getByRole("button", { name: /Send to Google Sheets \(2\)/ }).click();
+  await expect(frame.locator(".task.done")).toContainText("Sent 2 changes");
+
+  // Update fake server state to reflect the sent values before clicking Undo last send.
+  google.spreadsheet.sheets![0]!.data![0]!.rowData![1]!.values![1]!.userEnteredValue = { numberValue: 99 };
+  google.spreadsheet.sheets![0]!.data![0]!.rowData![1]!.values![1]!.formattedValue = "$99.00";
+  google.spreadsheet.sheets![0]!.data![0]!.rowData![3]!.values![1]!.note = "Updated note";
+
+  const undoBtn = frame.getByRole("button", { name: "Undo last send" });
+  await expect(undoBtn).toBeVisible();
+  await undoBtn.click();
+
+  await expect(frame.locator(".task.done")).toContainText("Undid the last send");
+  await expect(undoBtn).toHaveCount(0);
+  expect(google.batches).toHaveLength(2);
+  const undoJson = JSON.stringify(google.batches[1]!.requests);
+  expect(undoJson).toContain('"numberValue":10.5');
+  expect(undoJson).toContain('"note":"Auto-summed"');
+});
+
+test.describe("phone / narrow layout", () => {
+  test.use({ hasTouch: true, viewport: { width: 1000, height: 900 } });
+
+  test("narrow phone layout uses edge-to-edge grid, slim bottom bar, and foldable To send sheet", async ({ page }) => {
+    const conv = await startWithTheAgent(page);
+
+    await tool(conv, "app_open", { app: "google-sheets", file: "phone.gsheet" });
+    await tool(conv, "apply", { op: { op: "link", url: URL } });
+    await tool(conv, "app_run", { task: "pull" });
+    await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 42 } });
+
+    const frame = view(page);
+    await expect(frame.locator("h2")).toHaveText("Q4 Budget");
+
+    // Starts folded as a slim bottom bar with counts and Send button.
+    await expect(frame.locator(".sidebar.narrow.folded .slim-bar")).toBeVisible();
+    await expect(frame.locator(".slim-count")).toContainText("To send");
+    await expect(frame.locator(".slim-count .count-badge")).toHaveText("1");
+    await expect(frame.locator(".slim-bar").getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+
+    // Tapping the count opens the To send list as a bottom sheet.
+    await frame.locator(".slim-count").tap();
+    await expect(frame.locator(".sidebar.narrow.sheet-open")).toBeVisible();
+    await frame.locator(".change-card").getByRole("button", { name: "Approve" }).tap();
+
+    // Tapping the handle folds the sheet back down, and the slim bar now shows Send (1).
+    await frame.getByRole("button", { name: "Fold To send sheet" }).tap();
+    await expect(frame.locator(".sidebar.narrow.folded .slim-bar")).toBeVisible();
+    await expect(frame.locator(".slim-bar").getByRole("button", { name: "Send (1)" })).toBeEnabled();
+  });
+});

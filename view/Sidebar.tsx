@@ -1,15 +1,20 @@
-import { EMPTY_VALUE, formatCellValue, type Change } from "../shared/document.ts";
+import { EMPTY_VALUE, formatCellValue, type Change, type LastSend } from "../shared/document.ts";
 import { changeSummary } from "../shared/grid.ts";
 
 interface SidebarProps {
   changes: Change[];
+  lastSend: LastSend | null;
   activeChangeId: string | null;
   busy: boolean;
+  narrow: boolean;
+  sheetOpen: boolean;
+  onToggleSheet(open: boolean): void;
   onSelectChange(change: Change): void;
   onApprove(id: string, approved: boolean): void;
   onApproveAll(): void;
   onDrop(id: string): void;
   onSend(): void;
+  onUndoSend(): void;
 }
 
 function changeDetail(c: Change): string | null {
@@ -44,19 +49,66 @@ function changeDetail(c: Change): string | null {
 
 export function Sidebar({
   changes,
+  lastSend,
   activeChangeId,
   busy,
+  narrow,
+  sheetOpen,
+  onToggleSheet,
   onSelectChange,
   onApprove,
   onApproveAll,
   onDrop,
   onSend,
+  onUndoSend,
 }: SidebarProps) {
   const approvedCount = changes.filter((c) => c.approved).length;
   const allApproved = changes.length > 0 && approvedCount === changes.length;
+  const folded = narrow && !sheetOpen;
+
+  if (folded) {
+    return (
+      <aside className="sidebar narrow folded" aria-label="To send">
+        <div className="slim-bar">
+          <button
+            type="button"
+            className="slim-count"
+            aria-expanded="false"
+            onClick={() => onToggleSheet(true)}
+          >
+            <span>To send</span>
+            <span className="count-badge">{changes.length}</span>
+            {approvedCount > 0 && <span className="approved-mini">{approvedCount} approved</span>}
+          </button>
+          <div className="row slim-actions">
+            {lastSend && approvedCount === 0 && (
+              <button type="button" disabled={busy} title={`Undo ${lastSend.summary}`} onClick={onUndoSend}>
+                Undo last send
+              </button>
+            )}
+            <button type="button" className="primary" disabled={approvedCount === 0 || busy} onClick={onSend}>
+              Send{approvedCount > 0 ? ` (${approvedCount})` : ""}
+            </button>
+          </div>
+        </div>
+      </aside>
+    );
+  }
 
   return (
-    <aside className="sidebar" aria-label="To send">
+    <aside className={`sidebar ${narrow ? "narrow sheet-open" : ""}`} aria-label="To send">
+      {narrow && (
+        <button
+          type="button"
+          className="sheet-handle"
+          aria-label="Fold To send sheet"
+          aria-expanded="true"
+          onClick={() => onToggleSheet(false)}
+        >
+          <span className="handle-bar" />
+        </button>
+      )}
+
       <div className="sidebar-head">
         <div className="row">
           <h3>To send</h3>
@@ -69,6 +121,17 @@ export function Sidebar({
           <button type="button" className="primary" disabled={approvedCount === 0 || busy} onClick={onSend}>
             Send to Google Sheets{approvedCount > 0 ? ` (${approvedCount})` : ""}
           </button>
+          {lastSend && (
+            <button
+              type="button"
+              className="undo-send-btn"
+              disabled={busy}
+              title={`Undo ${lastSend.summary}`}
+              onClick={onUndoSend}
+            >
+              Undo last send
+            </button>
+          )}
         </div>
       </div>
 
@@ -86,7 +149,10 @@ export function Sidebar({
                 key={c.id}
                 data-change-id={c.id}
                 className={`change-card ${active ? "active" : ""} ${c.approved ? "approved" : ""} ${c.problem ? "conflicted" : ""}`}
-                onClick={() => onSelectChange(c)}
+                onClick={() => {
+                  onSelectChange(c);
+                  if (narrow) onToggleSheet(false);
+                }}
               >
                 <div className="card-top">
                   <span className={`author-chip ${c.author}`}>{c.author === "you" ? "You" : "Agent"}</span>
