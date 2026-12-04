@@ -314,18 +314,84 @@ textarea {
   resize: vertical;
 }
 
-.table-wrap {
+.table-viewport {
   flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 12px;
+  grid-template-rows: minmax(0, 1fr) 12px;
+}
+
+.table-wrap {
+  grid-column: 1;
+  grid-row: 1;
   overflow: auto;
   min-height: 0;
+  min-width: 0;
+  scrollbar-width: none;
+}
+
+.table-wrap::-webkit-scrollbar {
+  display: none;
+}
+
+.v-scrollbar,
+.h-scrollbar {
+  position: relative;
+  background: light-dark(#f1f3f4, #202124);
+  user-select: none;
+  touch-action: none;
+}
+
+.v-scrollbar {
+  grid-column: 2;
+  grid-row: 1;
+  border-left: 1px solid light-dark(#e2e3e3, #33363b);
+}
+
+.h-scrollbar {
+  grid-column: 1;
+  grid-row: 2;
+  border-top: 1px solid light-dark(#e2e3e3, #33363b);
+}
+
+.sb-corner {
+  grid-column: 2;
+  grid-row: 2;
+  background: light-dark(#f1f3f4, #202124);
+  border-left: 1px solid light-dark(#e2e3e3, #33363b);
+  border-top: 1px solid light-dark(#e2e3e3, #33363b);
+}
+
+.sb-thumb {
+  position: absolute;
+  border-radius: 999px;
+  background: light-dark(#b0b5bc, #5f6368);
+  cursor: pointer;
+}
+
+.sb-thumb:hover,
+.sb-thumb:active {
+  background: light-dark(#80868b, #80868b);
+}
+
+.v-thumb {
+  left: 2px;
+  right: 2px;
+}
+
+.h-thumb {
+  top: 2px;
+  bottom: 2px;
 }
 
 .sheet-grid {
   border-collapse: separate;
   border-spacing: 0;
   table-layout: fixed;
-  width: max-content;
   min-width: 100%;
+  isolation: isolate;
   user-select: none;
   font-family: Arial, system-ui, -apple-system, sans-serif;
   font-size: 12.5px;
@@ -416,7 +482,7 @@ textarea {
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
-  overflow: visible;
+  overflow: hidden;
   text-overflow: clip;
   vertical-align: top;
   padding: 3px 6px;

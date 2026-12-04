@@ -461,4 +461,28 @@ describe("Google Sheets document & operations", () => {
     expect(bounds.endRow).toBeGreaterThanOrEqual(132);
     expect(bounds.endCol).toBeGreaterThanOrEqual(26);
   });
+
+  test("strips imported Excel threaded-comment boilerplate and tc={guid} author ids", () => {
+    const resp = sampleGoogleResponse();
+    resp.sheets![0]!.commentAnchors = [
+      { anchorId: "a1", range: { sheetId: 42, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 2, endColumnIndex: 3 } },
+    ];
+    resp.comments = [
+      {
+        commentId: "doco.xl1",
+        anchorId: "a1",
+        status: "OPEN",
+        headPost: {
+          postId: "doco.xl1",
+          author: { displayName: "tc={0287cb8a-2f1e-43d9-93c2-37cf6f009550}" },
+          content:
+            "[Threaded comment] Your version of Excel allows you to read this threaded comment; however, any edits to it will get removed if the file is opened in a newer version of Excel. Learn more: https://go.microsoft.com/fwlink/?linkid=870924 Comment: Your name.",
+        },
+        replies: [],
+      },
+    ];
+    const snap = snapshotOf(resp, resp, "A1:Z100", "ana@example.com", 1000);
+    expect(snap.comments?.[0]?.author).toBe("Excel comment");
+    expect(snap.comments?.[0]?.content).toBe("Your name.");
+  });
 });

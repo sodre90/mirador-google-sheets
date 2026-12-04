@@ -44,7 +44,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
 
   useEffect(() => {
     const pending = pendingPullRef.current;
-    if (!pending) return;
+    if (!pending || busy) return;
     if (pending.kind === "window" && doc.window.tab === pending.tab && doc.window.range === pending.range) {
       pendingPullRef.current = null;
       window.mirador.run("pull");
@@ -52,7 +52,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
       pendingPullRef.current = null;
       window.mirador.run("pull");
     }
-  }, [doc.window.tab, doc.window.range, doc.url, doc.spreadsheetId]);
+  }, [doc.window.tab, doc.window.range, doc.url, doc.spreadsheetId, busy]);
 
   useEffect(() => {
     const pending = pendingTabScrollRef.current;
@@ -142,10 +142,11 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
       // Let the host's apply() report the invalid range error.
     }
     if (doc.window.tab === tab && doc.window.range === normRange) {
-      window.mirador.run("pull");
+      if (!busy) window.mirador.run("pull");
       return;
     }
     pendingPullRef.current = { kind: "window", tab, range: normRange };
+    if (busy) window.mirador.stopTask();
     window.mirador.apply({ op: "window", tab, range: normRange });
   };
 

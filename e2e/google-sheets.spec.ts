@@ -590,6 +590,23 @@ test("clicking a change in To send scrolls it into view, skips fake (cleared) on
   await expect(frame.locator('[data-cell="M60"]')).toHaveClass(/highlighted/);
   await expect(frame.locator('[data-cell="M60"]')).toHaveClass(/cell-wrap/);
 
+  // Dragging the custom horizontal and vertical scrollbar sliders moves scrollLeft and scrollTop smoothly.
+  const hThumb = (await frame.locator(".h-thumb").boundingBox())!;
+  await page.mouse.move(hThumb.x + hThumb.width / 2, hThumb.y + hThumb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(hThumb.x + hThumb.width / 2 + 120, hThumb.y + hThumb.height / 2, { steps: 4 });
+  await page.mouse.up();
+  const afterHDrag = await frame.locator(".table-wrap").evaluate((el) => el.scrollLeft);
+  expect(afterHDrag).toBeGreaterThan(scrollPos.left + 50);
+
+  const vThumb = (await frame.locator(".v-thumb").boundingBox())!;
+  await page.mouse.move(vThumb.x + vThumb.width / 2, vThumb.y + vThumb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(vThumb.x + vThumb.width / 2, vThumb.y + vThumb.height / 2 - 120, { steps: 4 });
+  await page.mouse.up();
+  const afterVDrag = await frame.locator(".table-wrap").evaluate((el) => el.scrollTop);
+  expect(afterVDrag).toBeLessThan(scrollPos.top - 50);
+
   // Even after narrowing window to Z2:Z4 and pulling, A2 stays visible and Whole sheet button resets range.
   await tool(conv, "apply", { op: { op: "window", range: "Z2:Z4" } });
   await tool(conv, "app_run", { task: "pull" });

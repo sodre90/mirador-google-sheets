@@ -141,10 +141,57 @@ export function Grid({
   const [asking, setAsking] = useState(false);
   const [customWidths, setCustomWidths] = useState<Record<number, number>>({});
   const [measuredFrozenTops, setMeasuredFrozenTops] = useState<number[]>([]);
+  const [scrollMetrics, setScrollMetrics] = useState({
+    scrollLeft: 0,
+    scrollTop: 0,
+    scrollWidth: 0,
+    scrollHeight: 0,
+    clientWidth: 0,
+    clientHeight: 0,
+  });
 
   const cellInputRef = useRef<HTMLInputElement | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const tableRef = useRef<HTMLTableElement | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
+  const hTrackRef = useRef<HTMLDivElement | null>(null);
+  const vTrackRef = useRef<HTMLDivElement | null>(null);
+
+  const syncScrollMetrics = () => {
+    const wrap = tableWrapRef.current;
+    if (!wrap) return;
+    setScrollMetrics((prev) => {
+      if (
+        prev.scrollLeft === wrap.scrollLeft &&
+        prev.scrollTop === wrap.scrollTop &&
+        prev.scrollWidth === wrap.scrollWidth &&
+        prev.scrollHeight === wrap.scrollHeight &&
+        prev.clientWidth === wrap.clientWidth &&
+        prev.clientHeight === wrap.clientHeight
+      ) {
+        return prev;
+      }
+      return {
+        scrollLeft: wrap.scrollLeft,
+        scrollTop: wrap.scrollTop,
+        scrollWidth: wrap.scrollWidth,
+        scrollHeight: wrap.scrollHeight,
+        clientWidth: wrap.clientWidth,
+        clientHeight: wrap.clientHeight,
+      };
+    });
+  };
+
+  useEffect(() => {
+    syncScrollMetrics();
+    const wrap = tableWrapRef.current;
+    const tbl = tableRef.current;
+    if (!wrap || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncScrollMetrics);
+    ro.observe(wrap);
+    if (tbl) ro.observe(tbl);
+    return () => ro.disconnect();
+  }, [snapshot, changes, customWidths]);
 
   // Reset per-tab width overrides when switching tabs.
   useEffect(() => {
@@ -206,6 +253,7 @@ export function Grid({
       nextTop = Math.max(0, targetTopInScroll - frozenTopPx - 24);
     }
     wrap.scrollTo({ left: nextLeft, top: nextTop });
+    syncScrollMetrics();
   }, [scrollRequest]);
 
   useEffect(() => {
@@ -350,6 +398,65 @@ export function Grid({
       }),
     [visibleDisplayCols, customWidths, snapshot.colWidths],
   );
+
+  const totalTableWidth = useMemo(
+    () => ROW_HDR_WIDTH + colPixelWidths.reduce((sum, w) => sum + w, 0),
+    [colPixelWidths],
+  );
+
+  const maxScrollX = Math.max(0, scrollMetrics.scrollWidth - scrollMetrics.clientWidth);
+  const maxScrollY = Math.max(0, scrollMetrics.scrollHeight - scrollMetrics.clientHeight);
+  const hThumbPct =
+    scrollMetrics.scrollWidth > 0 && maxScrollX > 1
+      ? Math.max(8, Math.min(100, (scrollMetrics.clientWidth / scrollMetrics.scrollWidth) * 100))
+      : 100;
+  const hThumbLeftPct = maxScrollX > 1 ? (scrollMetrics.scrollLeft / maxScrollX) * (100 - hThumbPct) : 0;
+  const vThumbPct =
+    scrollMetrics.scrollHeight > 0 && maxScrollY > 1
+      ? Math.max(8, Math.min(100, (scrollMetrics.clientHeight / scrollMetrics.scrollHeight) * 100))
+      : 100;
+  const vThumbTopPct = maxScrollY > 1 ? (scrollMetrics.scrollTop / maxScrollY) * (100 - vThumbPct) : 0;
+
+  const startThumbDrag = (axis: "x" | "y", startClientPos: number) => {
+    const wrap = tableWrapRef.current;
+    const track = axis === "x" ? hTrackRef.current : vTrackRef.current;
+    if (!wrap || !track) return;
+    const maxScroll = axis === "x" ? wrap.scrollWidth - wrap.clientWidth : wrap.scrollHeight - wrap.clientHeight;
+    if (maxScroll <= 0) return;
+    const trackSize = axis === "x" ? track.clientWidth : track.clientHeight;
+    const thumbFrac = (axis === "x" ? hThumbPct : vThumbPct) / 100;
+    const usableTrack = Math.max(1, trackSize * (1 - thumbFrac));
+    const startScroll = axis === "x" ? wrap.scrollLeft : wrap.scrollTop;
+
+    const onMove = (e: PointerEvent) => {
+      const delta = (axis === "x" ? e.clientX : e.clientY) - startClientPos;
+      const next = clamp(startScroll + (delta / usableTrack) * maxScroll, 0, maxScroll);
+      if (axis === "x") wrap.scrollLeft = next;
+      else wrap.scrollTop = next;
+      syncScrollMetrics();
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const jumpOnTrack = (axis: "x" | "y", clientPos: number) => {
+    const wrap = tableWrapRef.current;
+    const track = axis === "x" ? hTrackRef.current : vTrackRef.current;
+    if (!wrap || !track) return;
+    const rect = track.getBoundingClientRect();
+    const maxScroll = axis === "x" ? wrap.scrollWidth - wrap.clientWidth : wrap.scrollHeight - wrap.clientHeight;
+    if (maxScroll <= 0) return;
+    const frac = clamp((clientPos - (axis === "x" ? rect.left : rect.top)) / Math.max(1, axis === "x" ? rect.width : rect.height), 0, 1);
+    if (axis === "x") wrap.scrollLeft = frac * maxScroll;
+    else wrap.scrollTop = frac * maxScroll;
+    syncScrollMetrics();
+  };
 
   // Cumulative sticky left offsets for frozen columns.
   const frozenLeftByColIdx = useMemo(() => {
@@ -727,8 +834,9 @@ export function Grid({
         </div>
       )}
 
-      <div className="table-wrap" ref={tableWrapRef}>
-        <table className="sheet-grid" role="grid">
+      <div className="table-viewport">
+        <div className="table-wrap" ref={tableWrapRef} onScroll={syncScrollMetrics}>
+          <table className="sheet-grid" ref={tableRef} style={{ width: totalTableWidth }} role="grid">
           <colgroup>
             <col style={{ width: ROW_HDR_WIDTH }} />
             {colPixelWidths.map((w, i) => (
@@ -1035,6 +1143,60 @@ export function Grid({
             })}
           </tbody>
         </table>
+      </div>
+
+        <div
+          className={`v-scrollbar ${maxScrollY <= 1 ? "inactive" : ""}`}
+          ref={vTrackRef}
+          role="scrollbar"
+          aria-orientation="vertical"
+          aria-label="Vertical sheet scrollbar"
+          aria-valuenow={Math.round(scrollMetrics.scrollTop)}
+          aria-valuemin={0}
+          aria-valuemax={Math.round(maxScrollY)}
+          onPointerDown={(e) => {
+            if (e.target === vTrackRef.current) jumpOnTrack("y", e.clientY);
+          }}
+        >
+          {maxScrollY > 1 && (
+            <div
+              className="sb-thumb v-thumb"
+              style={{ height: `${vThumbPct}%`, top: `${vThumbTopPct}%` }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                startThumbDrag("y", e.clientY);
+              }}
+            />
+          )}
+        </div>
+
+        <div
+          className={`h-scrollbar ${maxScrollX <= 1 ? "inactive" : ""}`}
+          ref={hTrackRef}
+          role="scrollbar"
+          aria-orientation="horizontal"
+          aria-label="Horizontal sheet scrollbar"
+          aria-valuenow={Math.round(scrollMetrics.scrollLeft)}
+          aria-valuemin={0}
+          aria-valuemax={Math.round(maxScrollX)}
+          onPointerDown={(e) => {
+            if (e.target === hTrackRef.current) jumpOnTrack("x", e.clientX);
+          }}
+        >
+          {maxScrollX > 1 && (
+            <div
+              className="sb-thumb h-thumb"
+              style={{ width: `${hThumbPct}%`, left: `${hThumbLeftPct}%` }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                startThumbDrag("x", e.clientX);
+              }}
+            />
+          )}
+        </div>
+        <div className="sb-corner" />
       </div>
 
       {snapshot.tabs.length > 0 && (

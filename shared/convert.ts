@@ -289,6 +289,18 @@ export function snapshotOf(
     }
   }
 
+const EXCEL_THREADED_PREFIX =
+  /^\[Threaded comment\]\s*Your version of Excel allows you to read this threaded comment;[\s\S]*?Comment:\s*/i;
+
+function cleanCommentText(raw: string): string {
+  return raw.replace(EXCEL_THREADED_PREFIX, "").trim();
+}
+
+function cleanCommentAuthor(raw: string): string {
+  if (/^tc=\{[0-9a-f-]+\}$/i.test(raw.trim())) return "Excel comment";
+  return raw;
+}
+
   const comments: CommentThread[] = [];
   for (const thread of gridResponse.comments ?? []) {
     if (!thread.commentId || !thread.headPost) continue;
@@ -297,14 +309,14 @@ export function snapshotOf(
     comments.push({
       commentId: thread.commentId,
       cell,
-      content: thread.headPost.content ?? "",
-      author: thread.headPost.author?.displayName ?? (thread.headPost.author?.me ? account : "Unknown"),
+      content: cleanCommentText(thread.headPost.content ?? ""),
+      author: cleanCommentAuthor(thread.headPost.author?.displayName ?? (thread.headPost.author?.me ? account : "Unknown")),
       status: thread.status === "RESOLVED" ? "RESOLVED" : "OPEN",
       createTime: thread.headPost.createTime,
       replies: (thread.replies ?? []).map((r, i) => ({
         postId: r.postId ?? `${thread.commentId}-r${i + 1}`,
-        content: r.content ?? "",
-        author: r.author?.displayName ?? (r.author?.me ? account : "Unknown"),
+        content: cleanCommentText(r.content ?? ""),
+        author: cleanCommentAuthor(r.author?.displayName ?? (r.author?.me ? account : "Unknown")),
         createTime: r.createTime,
       })),
     });
