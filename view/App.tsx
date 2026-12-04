@@ -1,11 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppDocumentState } from "../mirador/api.ts";
-import { formatCell, parseA1Range, rectCells } from "../shared/a1.ts";
-import { formatCellValue, parseUserInput, type Change, type GoogleSheet } from "../shared/document.ts";
+import { formatCell, formatRect, indexToCol, parseA1Range, rectCells } from "../shared/a1.ts";
+import { DEFAULT_RANGE, formatCellValue, parseUserInput, type Change, type GoogleSheet, type TabMeta } from "../shared/document.ts";
 import { cellOverlayAt, changeTouchedAddresses, projectGrid } from "../shared/grid.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import { Grid } from "./Grid.tsx";
 import { Sidebar } from "./Sidebar.tsx";
+
+function wholeRangeForTab(tabs: TabMeta[], tabTitle: string | null): string {
+  const meta = tabTitle ? tabs.find((t) => t.title === tabTitle) : tabs[0];
+  if (!meta) return DEFAULT_RANGE;
+  const cols = Math.max(1, Math.min(meta.columnCount, 52));
+  const rows = Math.max(1, Math.min(meta.rowCount, 500));
+  return `A1:${indexToCol(cols - 1)}${rows}`;
+}
 
 export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const { document: doc, problem, task } = state;
@@ -20,6 +28,22 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
+  const [scrollRequest, setScrollRequest] = useState<{ cell: string; changeId?: string | null; seq: number } | null>(null);
+  const pendingTabScrollRef = useRef<{ tab: string; cell: string; changeId?: string | null } | null>(null);
+  const scrollSeqRef = useRef(1);
+
+  const requestScroll = (cell: string, changeId?: string | null) => {
+    setSelectedCell(cell);
+    setScrollRequest({ cell, changeId, seq: scrollSeqRef.current++ });
+  };
+
+  useEffect(() => {
+    const pending = pendingTabScrollRef.current;
+    if (pending && doc.snapshot && doc.snapshot.tab === pending.tab) {
+      pendingTabScrollRef.current = null;
+      requestScroll(pending.cell, pending.changeId);
+    }
+  }, [doc.snapshot?.tab, doc.snapshot?.pulledAt]);
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 680px)");
@@ -62,13 +86,13 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
         const next = doc.changes[(idx + 1) % doc.changes.length]!;
         setActiveChangeId(next.id);
         const cells = changeTouchedAddresses(next, doc);
-        if (cells[0]) setSelectedCell(cells[0]);
+        if (cells[0]) requestScroll(cells[0], next.id);
       } else if (e.key === "k" || e.key === "K") {
         e.preventDefault();
         const prev = doc.changes[(idx <= 0 ? doc.changes.length : idx) - 1]!;
         setActiveChangeId(prev.id);
         const cells = changeTouchedAddresses(prev, doc);
-        if (cells[0]) setSelectedCell(cells[0]);
+        if (cells[0]) requestScroll(cells[0], prev.id);
       } else if ((e.key === "a" || e.key === "A") && idx !== -1 && !busy) {
         e.preventDefault();
         const cur = doc.changes[idx]!;
@@ -92,6 +116,43 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const applyWindowAndPull = (tab: string | null, range: string) => {
     window.mirador.apply({ op: "window", tab, range });
     window.mirador.run("pull");
+  };
+
+  const loadWholeSheet = (tabName?: string | null) => {
+    const targetTab = tabName ?? doc.snapshot?.tab ?? doc.window.tab;
+    const fullRange = wholeRangeForTab(doc.snapshot?.tabs ?? [], targetTab);
+    setRangeInput(fullRange);
+    applyWindowAndPull(targetTab, fullRange);
+  };
+
+  const loadedIsPartial = Boolean(
+    doc.snapshot &&
+      (doc.snapshot.range.startRow > 0 ||
+        doc.snapshot.range.startCol > 0 ||
+        (doc.window.range !== wholeRangeForTab(doc.snapshot.tabs, doc.snapshot.tab) &&
+          formatRect(doc.snapshot.range) !== wholeRangeForTab(doc.snapshot.tabs, doc.snapshot.tab))),
+  );
+
+  const partialRangeNotice =
+    doc.snapshot && (doc.snapshot.range.startRow > 0 || doc.snapshot.range.startCol > 0)
+      ? `Only ${formatRect(doc.snapshot.range)} was loaded from ${doc.localFile ? doc.localFile : "Google Sheets"}.`
+      : null;
+
+  const focusChange = (c: Change) => {
+    setActiveChangeId(c.id);
+    const cells = changeTouchedAddresses(c, doc);
+    let targetCell = cells[0];
+    if (!targetCell && (c.kind === "set" || c.kind === "clear" || c.kind === "format")) {
+      const r = parseA1Range(c.range);
+      targetCell = formatCell(r.startRow, r.startCol);
+    }
+    if (!targetCell) return;
+    if (doc.snapshot && c.tab !== doc.snapshot.tab) {
+      pendingTabScrollRef.current = { tab: c.tab, cell: targetCell, changeId: c.id };
+      loadWholeSheet(c.tab);
+    } else {
+      requestScroll(targetCell, c.id);
+    }
   };
 
   const taskNeedsSignIn =
@@ -118,7 +179,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                 aria-label="Tab"
                 value={doc.snapshot.tab}
                 disabled={busy}
-                onChange={(e) => applyWindowAndPull(e.target.value, rangeInput)}
+                onChange={(e) => loadWholeSheet(e.target.value)}
               >
                 {doc.snapshot.tabs.map((t) => (
                   <option key={t.sheetId} value={t.title}>
@@ -139,6 +200,11 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                   }
                 }}
               />
+              {loadedIsPartial && (
+                <button type="button" className="desktop-only" disabled={busy} onClick={() => loadWholeSheet()}>
+                  Whole sheet
+                </button>
+              )}
               <button
                 type="button"
                 className="desktop-only"
@@ -170,6 +236,16 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                         {SIGN_IN}
                       </button>
                     )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        loadWholeSheet();
+                      }}
+                    >
+                      Show whole sheet
+                    </button>
                     <button
                       type="button"
                       disabled={busy}
@@ -271,7 +347,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
                   <input
                     aria-label="Range"
                     className="range-input"
-                    placeholder="A1:Z100"
+                    placeholder="A1:AZ500"
                     value={rangeInput}
                     onChange={(e) => setRangeInput(e.target.value)}
                   />
@@ -307,11 +383,14 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             selectedCell={selectedCell}
             activeChangeId={activeChangeId}
             highlightedCells={highlightedCells}
+            scrollRequest={scrollRequest}
+            partialRangeNotice={partialRangeNotice}
+            onLoadWholeSheet={() => loadWholeSheet()}
             onSelectCell={(addr, changeId) => {
               setSelectedCell(addr);
               if (changeId !== undefined) setActiveChangeId(changeId);
             }}
-            onSelectTab={(tabName) => applyWindowAndPull(tabName, rangeInput)}
+            onSelectTab={(tabName) => loadWholeSheet(tabName)}
             onCommitCell={(addr, raw) => {
               const parsed = parseUserInput(raw);
               const val =
@@ -365,6 +444,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
           <Sidebar
             changes={doc.changes}
             comments={doc.snapshot.comments ?? []}
+            activeTabName={doc.snapshot.tab}
             lastSend={doc.lastSend ?? null}
             isLocalFile={isLocalFile}
             activeChangeId={activeChangeId}
@@ -372,16 +452,8 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             narrow={narrow}
             sheetOpen={sheetOpen}
             onToggleSheet={setSheetOpen}
-            onSelectChange={(c: Change) => {
-              setActiveChangeId(c.id);
-              const cells = changeTouchedAddresses(c, doc);
-              if (cells[0]) setSelectedCell(cells[0]);
-              else if (c.kind === "set" || c.kind === "clear" || c.kind === "format") {
-                const r = parseA1Range(c.range);
-                setSelectedCell(formatCell(r.startRow, r.startCol));
-              }
-            }}
-            onJumpCell={(cell) => setSelectedCell(cell)}
+            onSelectChange={focusChange}
+            onJumpCell={(cell) => requestScroll(cell)}
             onApprove={(id, approved) => window.mirador.apply({ op: "approve", id, approved })}
             onApproveAll={() => window.mirador.apply({ op: "approveAll", approved: true })}
             onDrop={(id) => window.mirador.apply({ op: "drop", id })}

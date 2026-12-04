@@ -5,6 +5,7 @@ import { changeSummary } from "../shared/grid.ts";
 interface SidebarProps {
   changes: Change[];
   comments: CommentThread[];
+  activeTabName: string;
   lastSend: LastSend | null;
   isLocalFile: boolean;
   activeChangeId: string | null;
@@ -68,6 +69,7 @@ function changeDetail(c: Change): string | null {
 export function Sidebar({
   changes,
   comments,
+  activeTabName,
   lastSend,
   isLocalFile,
   activeChangeId,
@@ -239,6 +241,7 @@ export function Sidebar({
                     <div className="card-top">
                       <span className={`author-chip ${c.author}`}>{c.author === "you" ? "You" : "Agent"}</span>
                       <span className="change-id quiet">{c.id}</span>
+                      {c.tab !== activeTabName && <span className="tab-chip">{c.tab}</span>}
                       {c.approved && <span className="approved-tag">Approved</span>}
                     </div>
                     <div className="card-title">{changeSummary(c)}</div>
@@ -249,7 +252,10 @@ export function Sidebar({
                         type="button"
                         className={c.approved ? "approved-btn" : "primary"}
                         disabled={busy}
-                        onClick={() => onApprove(c.id, !c.approved)}
+                        onClick={() => {
+                          onSelectChange(c);
+                          onApprove(c.id, !c.approved);
+                        }}
                       >
                         {c.approved ? "Approved ✓" : "Approve"}
                       </button>

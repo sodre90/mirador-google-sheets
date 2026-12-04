@@ -3,6 +3,7 @@ import type { AppAuthor } from "../mirador/api.ts";
 import { snapshotOf, type GoogleSpreadsheetResponse } from "../shared/convert.ts";
 import { newDocument, parseUserInput, type GoogleSheet, type Snapshot } from "../shared/document.ts";
 import { describeDocument } from "../shared/describe.ts";
+import { cellOverlayAt, changeTouchedAddresses, projectGrid, visibleGridBounds } from "../shared/grid.ts";
 import { applyOperation, parseDocument } from "../shared/operations.ts";
 import { planPush, planUndoSend } from "../shared/push.ts";
 
@@ -422,5 +423,42 @@ describe("Google Sheets document & operations", () => {
     expect(snap.cells["A2"]?.hasDropdown).toBe(true);
     // Conditional formatting stays in `display`, not `format`, so Send conflict checks stay clean.
     expect(snap.cells["A2"]?.format).toBeUndefined();
+  });
+
+  test("unchanged empty cells in a range set are not marked as pending/cleared, and same-tab narrow pulls keep the rest of the sheet", () => {
+    let doc = pulledDoc();
+    // Set Z2:Z4 where Z2 and Z4 are empty -> "", only Z3 changes.
+    doc = applyOperation(doc, { op: "set", range: "Z2:Z4", values: [[""], ["New review"], [""]] }, agent).document;
+    const grid = projectGrid(doc.snapshot!, doc.changes);
+    expect(cellOverlayAt(doc.snapshot!, grid, doc.changes, 1, 25).valueChange).toBeNull();
+    expect(cellOverlayAt(doc.snapshot!, grid, doc.changes, 2, 25).valueChange?.id).toBe("c1");
+    expect(cellOverlayAt(doc.snapshot!, grid, doc.changes, 3, 25).valueChange).toBeNull();
+    expect(changeTouchedAddresses(doc.changes[0]!, doc)).toEqual(["Z3"]);
+
+    // Narrow pull on Z2:Z4 merges into existing snapshot instead of wiping A1:B4.
+    doc = applyOperation(doc, { op: "drop", id: "c1" }, you).document;
+    const narrowResp = sampleGoogleResponse();
+    narrowResp.sheets![0]!.data = [
+      { startRow: 1, startColumn: 25, rowData: [{ values: [{ userEnteredValue: { stringValue: "Header Z2" }, formattedValue: "Header Z2" }] }] },
+    ];
+    const narrowSnap = snapshotOf(narrowResp, narrowResp, "Z2:Z4", "ana@example.com", 2000);
+    doc = applyOperation(doc, { op: "pulled", snapshot: narrowSnap }, agent).document;
+
+    // A2 ("Apples") survived the narrow pull, AND Z2 updated!
+    expect(doc.snapshot?.cells["A2"]?.formatted).toBe("Apples");
+    expect(doc.snapshot?.cells["Z2"]?.formatted).toBe("Header Z2");
+    // describeDocument respects the narrow window Z2:Z4 for the agent.
+    const desc = describeDocument(doc);
+    expect(desc).toContain("Header Z2");
+    expect(desc).not.toContain('A2: "Apples"');
+
+    // visibleGridBounds always starts at A1 and reaches pending edits like J132.
+    doc = applyOperation(doc, { op: "set", cell: "J132", value: "Far edit" }, agent).document;
+    const g2 = projectGrid(doc.snapshot!, doc.changes);
+    const bounds = visibleGridBounds(doc.snapshot!, g2, doc.changes);
+    expect(bounds.startRow).toBe(0);
+    expect(bounds.startCol).toBe(0);
+    expect(bounds.endRow).toBeGreaterThanOrEqual(132);
+    expect(bounds.endCol).toBeGreaterThanOrEqual(26);
   });
 });

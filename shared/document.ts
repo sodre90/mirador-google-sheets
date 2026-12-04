@@ -1,6 +1,6 @@
 import type { GridRect } from "./a1.ts";
 
-export const DEFAULT_RANGE = "A1:AZ200";
+export const DEFAULT_RANGE = "A1:AZ500";
 
 export interface SheetWindow {
   /** Tab title; null means the spreadsheet's first tab. */

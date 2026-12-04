@@ -1,6 +1,7 @@
 import { formatCell, indexToCol, parseA1Range, parseCell, rectCells, type GridRect } from "./a1.ts";
 import {
   EMPTY_VALUE,
+  cellValuesEqual,
   formatCellValue,
   type CellDisplayStyle,
   type CellFormat,
@@ -367,19 +368,23 @@ export function cellOverlayAt(
     if (c.kind === "set") {
       const rect = parseA1Range(c.range);
       if (virtualRow >= rect.startRow && virtualRow < rect.endRow && virtualCol >= rect.startCol && virtualCol < rect.endCol) {
-        if (!valueChange) beforeValue = value;
         const next = c.values[virtualRow - rect.startRow]?.[virtualCol - rect.startCol] ?? EMPTY_VALUE;
-        value = next;
-        formatted = formatCellValue(next);
-        valueChange = c;
+        if (!cellValuesEqual(value, next)) {
+          if (!valueChange) beforeValue = value;
+          value = next;
+          formatted = formatCellValue(next);
+          valueChange = c;
+        }
       }
     } else if (c.kind === "clear") {
       const rect = parseA1Range(c.range);
       if (virtualRow >= rect.startRow && virtualRow < rect.endRow && virtualCol >= rect.startCol && virtualCol < rect.endCol) {
-        if (!valueChange) beforeValue = value;
-        value = EMPTY_VALUE;
-        formatted = "";
-        valueChange = c;
+        if (value.kind !== "empty") {
+          if (!valueChange) beforeValue = value;
+          value = EMPTY_VALUE;
+          formatted = "";
+          valueChange = c;
+        }
       }
     } else if (c.kind === "note") {
       if (c.cell === addr) {
@@ -424,8 +429,26 @@ export function mergeFormat(base: CellFormat, patch: CellFormat): CellFormat {
 /** Collects all active virtual cells touched by a pending change, for UI selection and highlighting. */
 export function changeTouchedAddresses(change: Change, sheet: GoogleSheet): string[] {
   switch (change.kind) {
-    case "set":
-    case "clear":
+    case "set": {
+      const rect = parseA1Range(change.range);
+      const changed: string[] = [];
+      for (let r = rect.startRow; r < rect.endRow; r++) {
+        for (let c = rect.startCol; c < rect.endCol; c++) {
+          const addr = formatCell(r, c);
+          const before = change.before[addr] ?? EMPTY_VALUE;
+          const after = change.values[r - rect.startRow]?.[c - rect.startCol] ?? EMPTY_VALUE;
+          if (!cellValuesEqual(before, after)) changed.push(addr);
+        }
+      }
+      return changed.length > 0 ? changed : rectCells(rect).map((c) => c.address);
+    }
+    case "clear": {
+      const rect = parseA1Range(change.range);
+      const changed = rectCells(rect)
+        .filter(({ address }) => (change.before[address] ?? EMPTY_VALUE).kind !== "empty")
+        .map((c) => c.address);
+      return changed.length > 0 ? changed : rectCells(rect).map((c) => c.address);
+    }
     case "format":
       return rectCells(parseA1Range(change.range)).map((c) => c.address);
     case "note":
@@ -453,34 +476,36 @@ export function changeTouchedAddresses(change: Change, sheet: GoogleSheet): stri
   }
 }
 
-/** Extracts the minimal bounding rect of non-empty/changed cells in the active tab for compact rendering. */
+/** Extracts the grid bounds for rendering, always anchored at A1 and covering all pulled cells and pending changes. */
 export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, changes: Change[]): GridRect {
-  let maxRow = snapshot.range.startRow;
-  let maxCol = snapshot.range.startCol;
+  let maxRow = Math.max(snapshot.range.endRow - 1, 0);
+  let maxCol = Math.max(snapshot.range.endCol - 1, 0);
 
+  let dataMaxRow = 0;
+  let dataMaxCol = 0;
   for (const addr of Object.keys(snapshot.cells)) {
     const c = parseCell(addr);
-    maxRow = Math.max(maxRow, c.row);
-    maxCol = Math.max(maxCol, c.col);
+    dataMaxRow = Math.max(dataMaxRow, c.row);
+    dataMaxCol = Math.max(dataMaxCol, c.col);
   }
   for (const c of changes) {
     if (c.tab !== snapshot.tab) continue;
     if (c.kind === "set" || c.kind === "clear" || c.kind === "format") {
       const r = parseA1Range(c.range);
-      maxRow = Math.max(maxRow, r.endRow - 1);
-      maxCol = Math.max(maxCol, r.endCol - 1);
+      dataMaxRow = Math.max(dataMaxRow, r.endRow - 1);
+      dataMaxCol = Math.max(dataMaxCol, r.endCol - 1);
     } else if (c.kind === "note" || c.kind === "comment") {
       const p = parseCell(c.cell);
-      maxRow = Math.max(maxRow, p.row);
-      maxCol = Math.max(maxCol, p.col);
+      dataMaxRow = Math.max(dataMaxRow, p.row);
+      dataMaxCol = Math.max(dataMaxCol, p.col);
     } else if (c.kind === "insertRows") {
-      maxRow = Math.max(maxRow, c.atRow + c.count - 1);
+      dataMaxRow = Math.max(dataMaxRow, c.atRow + c.count - 1);
     } else if (c.kind === "deleteRows") {
-      maxRow = Math.max(maxRow, c.startRow + c.count - 1);
+      dataMaxRow = Math.max(dataMaxRow, c.startRow + c.count - 1);
     } else if (c.kind === "insertCols") {
-      maxCol = Math.max(maxCol, c.atColIndex + c.count);
+      dataMaxCol = Math.max(dataMaxCol, c.atColIndex + c.count);
     } else if (c.kind === "deleteCols") {
-      maxCol = Math.max(maxCol, c.startColIndex + c.count);
+      dataMaxCol = Math.max(dataMaxCol, c.startColIndex + c.count);
     }
   }
 
@@ -491,13 +516,20 @@ export function visibleGridBounds(snapshot: Snapshot, grid: ProjectedGrid, chang
     .filter((c): c is InsertColsChange => c.tab === snapshot.tab && c.kind === "insertCols")
     .reduce((sum, c) => sum + c.count, 0);
 
-  const endRow = Math.min(Math.max(maxRow + 6, snapshot.range.startRow + 15), Math.max(snapshot.range.endRow + insertedRows, maxRow + 2));
-  const endCol = Math.min(Math.max(maxCol + 4, snapshot.range.startCol + 8), Math.max(snapshot.range.endCol + insertedCols, maxCol + 2));
+  // Anchor at A1 (0, 0) so narrowing a window (e.g. Z2:Z14) never hides columns A..Y or pending edits elsewhere on the tab.
+  const endRow = Math.min(
+    Math.max(dataMaxRow + 6, 16),
+    Math.max(maxRow + 1 + insertedRows, dataMaxRow + 6),
+  );
+  const endCol = Math.min(
+    Math.max(dataMaxCol + 4, 8),
+    Math.max(maxCol + 1 + insertedCols, dataMaxCol + 4),
+  );
 
   return {
-    startRow: snapshot.range.startRow,
+    startRow: 0,
     endRow: Math.min(endRow, grid.activeRows.length),
-    startCol: snapshot.range.startCol,
+    startCol: 0,
     endCol: Math.min(endCol, grid.activeCols.length),
   };
 }

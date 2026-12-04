@@ -536,9 +536,26 @@ textarea {
 
 .cell-diff {
   display: flex;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 2px 6px;
   align-items: baseline;
-  overflow: hidden;
+}
+
+.partial-notice {
+  padding: 5px 12px;
+  font-size: 12px;
+  background: light-dark(#fef7e0, #2b2414);
+  color: light-dark(#7a4f01, #f3c978);
+  border-bottom: 1px solid light-dark(#f0c36d, #6b4e1e);
+  justify-content: space-between;
+}
+
+.tab-chip {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: light-dark(#e8eaed, #35373c);
+  color: light-dark(#444746, #bdc1c6);
 }
 
 .diff-old {

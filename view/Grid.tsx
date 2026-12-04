@@ -10,6 +10,12 @@ import {
 } from "../shared/document.ts";
 import { cellOverlayAt, visibleGridBounds, type ProjectedGrid } from "../shared/grid.ts";
 
+interface ScrollRequest {
+  cell: string;
+  changeId?: string | null;
+  seq: number;
+}
+
 interface GridProps {
   snapshot: Snapshot;
   grid: ProjectedGrid;
@@ -19,6 +25,9 @@ interface GridProps {
   selectedCell: string;
   activeChangeId: string | null;
   highlightedCells: Set<string>;
+  scrollRequest: ScrollRequest | null;
+  partialRangeNotice: string | null;
+  onLoadWholeSheet(): void;
   onSelectCell(addr: string, changeId?: string | null): void;
   onSelectTab(tab: string): void;
   onCommitCell(addr: string, raw: string): void;
@@ -98,6 +107,9 @@ export function Grid({
   selectedCell,
   activeChangeId,
   highlightedCells,
+  scrollRequest,
+  partialRangeNotice,
+  onLoadWholeSheet,
   onSelectCell,
   onSelectTab,
   onCommitCell,
@@ -146,6 +158,55 @@ export function Grid({
     setAnchor(next);
     setFocus(next);
   }, [selectedCell]);
+
+  // Scroll the grid viewport to a clicked change card or comment, clearing sticky frozen panes.
+  useEffect(() => {
+    if (!scrollRequest || !tableWrapRef.current) return;
+    const wrap = tableWrapRef.current;
+    const target =
+      (scrollRequest.changeId
+        ? wrap.querySelector<HTMLElement>(
+            `[data-deleted-by="${scrollRequest.changeId}"], [data-deleted-col-by="${scrollRequest.changeId}"], th[data-inserted-col-by="${scrollRequest.changeId}"]`,
+          )
+        : null) ?? wrap.querySelector<HTMLElement>(`[data-cell="${scrollRequest.cell}"]`);
+    if (!target) return;
+
+    const wrapRect = wrap.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+
+    // Compute sticky frozen offsets so the target cell never lands underneath frozen headers/columns.
+    let frozenTopPx = COL_HDR_HEIGHT;
+    const frozenTrs = wrap.querySelectorAll<HTMLElement>("tr[data-frozen-row]");
+    frozenTrs.forEach((tr) => {
+      frozenTopPx += tr.getBoundingClientRect().height || 0;
+    });
+    let frozenLeftPx = ROW_HDR_WIDTH;
+    const frozenThs = wrap.querySelectorAll<HTMLElement>("thead th.frozen-col-hdr");
+    frozenThs.forEach((th) => {
+      frozenLeftPx += th.getBoundingClientRect().width || 0;
+    });
+
+    const targetLeftInScroll = targetRect.left - wrapRect.left + wrap.scrollLeft;
+    const targetTopInScroll = targetRect.top - wrapRect.top + wrap.scrollTop;
+
+    const visibleLeft = wrap.scrollLeft + frozenLeftPx + 16;
+    const visibleRight = wrap.scrollLeft + wrap.clientWidth - 24;
+    const visibleTop = wrap.scrollTop + frozenTopPx + 16;
+    const visibleBottom = wrap.scrollTop + wrap.clientHeight - 24;
+
+    let nextLeft = wrap.scrollLeft;
+    let nextTop = wrap.scrollTop;
+    const targetRightInScroll = targetLeftInScroll + targetRect.width;
+    const targetBottomInScroll = targetTopInScroll + targetRect.height;
+
+    if (targetLeftInScroll < visibleLeft || targetRightInScroll > visibleRight) {
+      nextLeft = Math.max(0, targetLeftInScroll - frozenLeftPx - 24);
+    }
+    if (targetTopInScroll < visibleTop || targetBottomInScroll > visibleBottom) {
+      nextTop = Math.max(0, targetTopInScroll - frozenTopPx - 24);
+    }
+    wrap.scrollTo({ left: nextLeft, top: nextTop });
+  }, [scrollRequest]);
 
   useEffect(() => {
     const stop = () => {
@@ -657,6 +718,15 @@ export function Grid({
         </div>
       )}
 
+      {partialRangeNotice && (
+        <div className="partial-notice row">
+          <span>{partialRangeNotice}</span>
+          <button type="button" className="primary" disabled={busy} onClick={onLoadWholeSheet}>
+            Show whole sheet
+          </button>
+        </div>
+      )}
+
       <div className="table-wrap" ref={tableWrapRef}>
         <table className="sheet-grid" role="grid">
           <colgroup>
@@ -842,7 +912,12 @@ export function Grid({
                     const disp = ov.display;
                     const fill = disp.fill ?? ov.format.fill ?? masterSnap?.display?.fill ?? masterSnap?.format?.fill;
                     const textColor = disp.color ?? (fill ? contrastTextForFill(fill) : undefined);
-                    const isWrapped = disp.wrap === "WRAP" || ov.formatted.includes("\n");
+                    const beforeText = ov.beforeValue ? formatCellValue(ov.beforeValue) : "";
+                    const afterText = ov.value.kind === "empty" ? "" : ov.formatted || formatCellValue(ov.value);
+                    const isWrapped =
+                      disp.wrap === "WRAP" ||
+                      ov.formatted.includes("\n") ||
+                      (pendingVal && beforeText.length + afterText.length > 24);
                     const isNumeric =
                       ov.value.kind === "number" ||
                       (ov.value.kind === "formula" && /^[\d$€£+\-.,%\s]+$/.test(ov.formatted));
@@ -883,8 +958,6 @@ export function Grid({
                       .filter(Boolean)
                       .join(" ");
 
-                    const beforeText = ov.beforeValue ? formatCellValue(ov.beforeValue) : "";
-                    const afterText = ov.value.kind === "empty" ? "" : ov.formatted || formatCellValue(ov.value);
                     const tooltip = [
                       ov.value.kind === "formula" ? `Formula: ${ov.value.formula}` : null,
                       ov.note ? `Note: ${ov.note}` : null,

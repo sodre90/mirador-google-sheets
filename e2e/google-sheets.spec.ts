@@ -549,3 +549,41 @@ test("renders merged headers across frozen panes, column widths, wrapping, condi
   await frame.getByRole("button", { name: "Dismiss status" }).click();
   await expect(frame.locator(".task.done")).toHaveCount(0);
 });
+
+test("clicking a change in To send scrolls it into view, skips fake (cleared) on empty cells, and Whole sheet reloads full tab", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-sheets", file: "scroll-jump.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  // Propose a far-off change (M60) and a sparse multi-cell set (Z2:Z4) with empty unchanged rows.
+  await tool(conv, "apply", {
+    op: { op: "set", cell: "M60", value: "RELATED DOCUMENTATION — long proposed review text that should wrap cleanly" },
+  });
+  await tool(conv, "apply", {
+    op: { op: "set", range: "Z2:Z4", values: [[""], ["VERY SIMILAR — review on Z3"], [""]] },
+  });
+
+  const frame = view(page);
+  await expect(frame.locator(".change-card")).toHaveCount(2);
+
+  // Unchanged empty cells Z2 and Z4 must NOT show "(cleared)".
+  await expect(frame.locator('[data-cell="Z2"] .diff-cleared')).toHaveCount(0);
+  await expect(frame.locator('[data-cell="Z4"] .diff-cleared')).toHaveCount(0);
+  await expect(frame.locator('[data-cell="Z3"] ins.diff-new')).toContainText("VERY SIMILAR");
+
+  // Clicking c1 (Set M60) scrolls .table-wrap down and right so M60 is visible and highlighted!
+  await frame.locator('[data-change-id="c1"]').click();
+  const scrollPos = await frame.locator(".table-wrap").evaluate((el) => ({ top: el.scrollTop, left: el.scrollLeft }));
+  expect(scrollPos.top).toBeGreaterThan(200);
+  expect(scrollPos.left).toBeGreaterThan(200);
+  await expect(frame.locator('[data-cell="M60"]')).toHaveClass(/highlighted/);
+  await expect(frame.locator('[data-cell="M60"]')).toHaveClass(/cell-wrap/);
+
+  // Even after narrowing window to Z2:Z4 and pulling, A2 stays visible and Whole sheet button resets range.
+  await tool(conv, "apply", { op: { op: "window", range: "Z2:Z4" } });
+  await tool(conv, "app_run", { task: "pull" });
+  await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
+  await frame.getByRole("button", { name: "Whole sheet" }).click();
+  await expect(frame.getByLabel("Window range")).toHaveValue("A1:Z100");
+});

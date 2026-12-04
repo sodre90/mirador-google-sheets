@@ -1,4 +1,4 @@
-import { formatCell, formatRect, parseCell } from "./a1.ts";
+import { formatCell, formatRect, parseA1Range, parseCell } from "./a1.ts";
 import { formatCellValue, type CellFormat, type GoogleSheet } from "./document.ts";
 import { cellOverlayAt, changeSummary, projectGrid } from "./grid.ts";
 
@@ -34,15 +34,20 @@ export function describeDocument(doc: GoogleSheet): string {
   lines.push(`# ${snap.title}`);
   lines.push(doc.localFile ? `Local file: ${doc.localFile}` : `URL: ${doc.url ?? snap.title}`);
   lines.push(`Account: ${snap.account}${snap.locale ? ` · Locale: ${snap.locale}` : ""}`);
-  lines.push(`Active window: ${snap.tab} · ${formatRect(snap.range)}`);
+  lines.push(`Active window: ${snap.tab} · ${doc.window.range}${formatRect(snap.range) !== doc.window.range ? ` (loaded: ${formatRect(snap.range)})` : ""}`);
   if (snap.tabs.length > 0) {
     lines.push(`Tabs: ${snap.tabs.map((t) => `${t.title} (${t.rowCount}×${t.columnCount})`).join(", ")}`);
   }
 
-  // Gather all populated/noted/formatted active cells in the virtual grid.
+  const windowRect = parseA1Range(doc.window.range);
+  const inWindow = (row: number, col: number) =>
+    row >= windowRect.startRow && row < windowRect.endRow && col >= windowRect.startCol && col < windowRect.endCol;
+
+  // Gather all populated/noted/formatted active cells within the agent's active window.
   const cellRows = new Set<number>();
   const cellCols = new Map<number, Set<number>>();
   const addCoord = (row: number, col: number) => {
+    if (!inWindow(row, col)) return;
     cellRows.add(row);
     let cols = cellCols.get(row);
     if (!cols) {

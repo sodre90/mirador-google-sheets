@@ -470,6 +470,43 @@ function dropChangeWithReanchor(doc: GoogleSheet, id: string): GoogleSheet {
   return { ...doc, changes: remapped };
 }
 
+/**
+ * Merges a freshly pulled sub-range into an existing snapshot of the same tab so narrowing the agent's window
+ * (e.g. Z2:Z14) refreshes those cells without wiping the rest of the sheet from the user's grid.
+ */
+function mergeTabSnapshot(prev: Snapshot | null, incoming: Snapshot): Snapshot {
+  if (!prev || prev.tab !== incoming.tab || prev.sheetId !== incoming.sheetId) return incoming;
+  const r = incoming.range;
+  const cells: Snapshot["cells"] = {};
+  for (const [addr, cell] of Object.entries(prev.cells)) {
+    const p = parseCell(addr);
+    const inIncoming = p.row >= r.startRow && p.row < r.endRow && p.col >= r.startCol && p.col < r.endCol;
+    if (!inIncoming) cells[addr] = cell;
+  }
+  Object.assign(cells, incoming.cells);
+
+  const unionRange: GridRect = {
+    startRow: Math.min(prev.range.startRow, incoming.range.startRow),
+    endRow: Math.max(prev.range.endRow, incoming.range.endRow),
+    startCol: Math.min(prev.range.startCol, incoming.range.startCol),
+    endCol: Math.max(prev.range.endCol, incoming.range.endCol),
+  };
+
+  const colWidths = { ...(prev.colWidths ?? {}), ...(incoming.colWidths ?? {}) };
+  const rowHeights = { ...(prev.rowHeights ?? {}), ...(incoming.rowHeights ?? {}) };
+
+  return {
+    ...incoming,
+    range: unionRange,
+    cells,
+    merges: incoming.merges ?? prev.merges,
+    frozenRows: incoming.frozenRows ?? prev.frozenRows,
+    frozenCols: incoming.frozenCols ?? prev.frozenCols,
+    ...(Object.keys(colWidths).length > 0 ? { colWidths } : {}),
+    ...(Object.keys(rowHeights).length > 0 ? { rowHeights } : {}),
+  };
+}
+
 function nextChangeId(doc: GoogleSheet): [string, number] {
   return [`c${doc.nextId}`, doc.nextId + 1];
 }
@@ -559,10 +596,11 @@ export function applyOperation(
       if (!snapshot || typeof snapshot !== "object" || typeof snapshot.tab !== "string") {
         throw new Error("pulled requires a valid snapshot.");
       }
+      const merged = mergeTabSnapshot(document.snapshot, snapshot);
       const next: GoogleSheet = {
         ...document,
         window: { tab: snapshot.tab, range: formatRect(snapshot.range) },
-        snapshot,
+        snapshot: merged,
       };
       return { document: next, inverse, summary: `Read “${snapshot.title}” (${snapshot.tab})` };
     }
@@ -579,10 +617,15 @@ export function applyOperation(
           return c;
         });
       const lastSend = op.lastSend !== undefined ? (op.lastSend as GoogleSheet["lastSend"]) : (document.lastSend ?? null);
+      // If any sent change was a row/col insert or delete, don't keep stale coordinates from outside the pulled sub-range.
+      const shiftedSheet = document.changes.some(
+        (c) => sent.has(c.id) && (c.kind === "insertRows" || c.kind === "deleteRows" || c.kind === "insertCols" || c.kind === "deleteCols"),
+      );
+      const merged = shiftedSheet ? snapshot : mergeTabSnapshot(document.snapshot, snapshot);
       const next: GoogleSheet = {
         ...document,
         window: { tab: snapshot.tab, range: formatRect(snapshot.range) },
-        snapshot,
+        snapshot: merged,
         changes: remaining,
         lastSend: sent.size > 0 ? lastSend : (document.lastSend ?? null),
       };
