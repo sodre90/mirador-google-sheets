@@ -1,6 +1,6 @@
 import type { GridRect } from "./a1.ts";
 
-export const DEFAULT_RANGE = "A1:Z100";
+export const DEFAULT_RANGE = "A1:AZ200";
 
 export interface SheetWindow {
   /** Tab title; null means the spreadsheet's first tab. */
@@ -36,12 +36,29 @@ export interface CellFormat {
   fill?: string | null;
 }
 
+export interface CellDisplayStyle {
+  fill?: string;
+  color?: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  fontSize?: number;
+  wrap?: "WRAP" | "CLIP" | "OVERFLOW_CELL";
+  hAlign?: "LEFT" | "CENTER" | "RIGHT";
+  vAlign?: "TOP" | "MIDDLE" | "BOTTOM";
+}
+
 export interface CellSnapshot {
   input: CellValue;
   /** Evaluated/formatted text shown in the cell. */
   formatted: string;
   note?: string;
   format?: CellFormat;
+  /** Resolved visual styling (including conditional formatting, text colour, alignment, wrapping). */
+  display?: CellDisplayStyle;
+  /** True when the cell has a dropdown list/range data validation. */
+  hasDropdown?: boolean;
 }
 
 export interface CommentReply {
@@ -75,6 +92,16 @@ export interface Snapshot {
   cells: Record<string, CellSnapshot>;
   /** Cell-pinned comment threads on the active tab (Google Sheets v4). */
   comments?: CommentThread[];
+  /** Merged cell ranges (0-based GridRects) on the active tab. */
+  merges?: GridRect[];
+  /** Number of frozen rows at the top of the tab. */
+  frozenRows?: number;
+  /** Number of frozen columns at the left of the tab. */
+  frozenCols?: number;
+  /** Column widths in CSS pixels, keyed by 0-based column index. */
+  colWidths?: Record<number, number>;
+  /** Non-default row heights in CSS pixels, keyed by 0-based row index. */
+  rowHeights?: Record<number, number>;
 }
 
 export type ChangeAuthor = "agent" | "you";

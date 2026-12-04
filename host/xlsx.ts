@@ -4,6 +4,7 @@ import { formatCell, parseA1Range } from "../shared/a1.ts";
 import { rgbToHex, type GoogleRgbColor } from "../shared/convert.ts";
 import {
   EMPTY_VALUE,
+  type CellDisplayStyle,
   type CellFormat,
   type CellSnapshot,
   type CellValue,
@@ -86,6 +87,37 @@ function extractFormat(cell: ExcelJS.Cell): CellFormat | undefined {
   return Object.keys(out).length ? out : undefined;
 }
 
+function textArgbToHex(argb?: string): string | null {
+  if (!argb) return null;
+  const clean = argb.trim().toLowerCase();
+  const hex = clean.length === 8 ? clean.slice(2) : clean.length === 6 ? clean : null;
+  if (!hex || !/^[0-9a-f]{6}$/.test(hex) || hex === "000000") return null;
+  return `#${hex}`;
+}
+
+function extractDisplay(cell: ExcelJS.Cell): CellDisplayStyle | undefined {
+  const out: CellDisplayStyle = {};
+  if (cell.font?.bold) out.bold = true;
+  if (cell.font?.italic) out.italic = true;
+  if (cell.font?.underline) out.underline = true;
+  if (cell.font?.strike) out.strikethrough = true;
+  if (cell.font?.size && cell.font.size !== 10 && cell.font.size !== 11) out.fontSize = cell.font.size;
+  const color = textArgbToHex(cell.font?.color?.argb);
+  if (color) out.color = color;
+  if (cell.fill && cell.fill.type === "pattern" && cell.fill.pattern === "solid") {
+    const fill = argbToHex(cell.fill.fgColor?.argb);
+    if (fill) out.fill = fill;
+  }
+  if (cell.alignment?.wrapText) out.wrap = "WRAP";
+  if (cell.alignment?.horizontal === "left") out.hAlign = "LEFT";
+  else if (cell.alignment?.horizontal === "center") out.hAlign = "CENTER";
+  else if (cell.alignment?.horizontal === "right") out.hAlign = "RIGHT";
+  if (cell.alignment?.vertical === "top") out.vAlign = "TOP";
+  else if (cell.alignment?.vertical === "middle") out.vAlign = "MIDDLE";
+  else if (cell.alignment?.vertical === "bottom") out.vAlign = "BOTTOM";
+  return Object.keys(out).length ? out : undefined;
+}
+
 export async function readXlsxSnapshot(absPath: string, window: SheetWindow, pulledAt: number, tabOverride?: string | null): Promise<Snapshot> {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.readFile(absPath);
@@ -109,23 +141,45 @@ export async function readXlsxSnapshot(absPath: string, window: SheetWindow, pul
 
   const rect = parseA1Range(window.range);
   const cells: Record<string, CellSnapshot> = {};
+  const colWidths: Record<number, number> = {};
+  const rowHeights: Record<number, number> = {};
+
+  const maxColScan = Math.min(Math.max(ws.columnCount, 26), rect.endCol);
+  for (let c0 = rect.startCol; c0 < maxColScan; c0++) {
+    const col = ws.getColumn(c0 + 1);
+    if (typeof col.width === "number" && col.width > 0) {
+      colWidths[c0] = Math.round(col.width * 7.5 + 12);
+    }
+  }
 
   const maxRow = Math.min(ws.rowCount, rect.endRow);
   for (let r0 = rect.startRow; r0 < maxRow; r0++) {
     const row = ws.getRow(r0 + 1);
+    if (typeof row.height === "number" && row.height > 0) {
+      rowHeights[r0] = Math.round(row.height * 1.33);
+    }
     const maxCol = Math.min(Math.max(row.cellCount, ws.columnCount), rect.endCol);
     for (let c0 = rect.startCol; c0 < maxCol; c0++) {
       const cell = row.getCell(c0 + 1);
       const { input, formatted } = extractCellValue(cell);
       const note = extractNote(cell.note);
       const format = extractFormat(cell);
-      if (input.kind === "empty" && !note && !format) continue;
+      const display = extractDisplay(cell);
+      const hasDropdown = cell.dataValidation?.type === "list";
+      if (input.kind === "empty" && !note && !format && !display && !hasDropdown) continue;
       const snap: CellSnapshot = { input, formatted };
       if (note) snap.note = note;
       if (format) snap.format = format;
+      if (display) snap.display = display;
+      if (hasDropdown) snap.hasDropdown = true;
       cells[formatCell(r0, c0)] = snap;
     }
   }
+
+  const merges = (ws.model?.merges ?? []).map((rangeStr) => parseA1Range(rangeStr));
+  const firstView = ws.views?.[0] as { state?: string; xSplit?: number; ySplit?: number } | undefined;
+  const frozenRows = firstView?.state === "frozen" && typeof firstView.ySplit === "number" ? firstView.ySplit : 0;
+  const frozenCols = firstView?.state === "frozen" && typeof firstView.xSplit === "number" ? firstView.xSplit : 0;
 
   return {
     title: basename(absPath),
@@ -138,6 +192,11 @@ export async function readXlsxSnapshot(absPath: string, window: SheetWindow, pul
     range: rect,
     cells,
     comments: [],
+    ...(merges.length > 0 ? { merges } : {}),
+    ...(frozenRows > 0 ? { frozenRows } : {}),
+    ...(frozenCols > 0 ? { frozenCols } : {}),
+    ...(Object.keys(colWidths).length > 0 ? { colWidths } : {}),
+    ...(Object.keys(rowHeights).length > 0 ? { rowHeights } : {}),
   };
 }
 

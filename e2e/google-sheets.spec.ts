@@ -505,3 +505,47 @@ test("multi-cell drag selection formats a range, asks the agent, and inserts a c
   const sentJson = JSON.stringify(google.batches[0]!.requests);
   expect(sentJson).toContain('"dimension":"COLUMNS"');
 });
+
+test("renders merged headers across frozen panes, column widths, wrapping, conditional colours, dropdowns, and bottom tab bar", async ({ page }) => {
+  const sheet = google.spreadsheet.sheets![0]!;
+  sheet.properties.gridProperties = { rowCount: 100, columnCount: 30, frozenRowCount: 1, frozenColumnCount: 2 };
+  sheet.merges = [{ sheetId: 42, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 4 }];
+  sheet.data![0]!.columnMetadata = [{ pixelSize: 70 }, { pixelSize: 160 }, { pixelSize: 220 }, { pixelSize: 260 }];
+  sheet.data![0]!.rowData![0]!.values![0]!.effectiveFormat = {
+    backgroundColorStyle: { rgbColor: { red: 0.11, green: 0.16, blue: 0.29 } },
+    textFormat: { bold: true, foregroundColorStyle: { rgbColor: { red: 1, green: 1, blue: 1 } } },
+  };
+  sheet.data![0]!.rowData![1]!.values![0]!.effectiveFormat = {
+    backgroundColorStyle: { rgbColor: { red: 0.85, green: 0.92, blue: 0.83 } },
+    textFormat: { foregroundColorStyle: { rgbColor: { red: 0.07, green: 0.45, blue: 0.2 } } },
+    wrapStrategy: "WRAP",
+  };
+  sheet.data![0]!.rowData![1]!.values![0]!.dataValidation = { condition: { type: "ONE_OF_LIST" } };
+  google.spreadsheet.sheets!.push({
+    properties: { sheetId: 99, title: "Summary", gridProperties: { rowCount: 50, columnCount: 10 } },
+    data: [],
+  });
+
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-sheets", file: "fidelity.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  const frame = view(page);
+  // Merged A1:D1 splits across the 2-col freeze boundary: A1 (colspan=2, sticky) + C1 (colspan=2, inherits navy fill).
+  await expect(frame.locator('[data-cell="A1"]')).toHaveAttribute("colspan", "2");
+  await expect(frame.locator('[data-cell="A1"]')).toHaveClass(/frozen-corner-cell/);
+  await expect(frame.locator('[data-cell="B1"]')).toHaveCount(0);
+  await expect(frame.locator('[data-cell="C1"]')).toHaveAttribute("colspan", "2");
+  await expect(frame.locator('[data-cell="D1"]')).toHaveCount(0);
+
+  // Wrapped cell with dropdown indicator and effectiveFormat colour.
+  await expect(frame.locator('[data-cell="A2"]')).toHaveClass(/cell-wrap/);
+  await expect(frame.locator('[data-cell="A2"] .dropdown-arrow')).toBeVisible();
+
+  // Bottom tab bar shows both tabs and dismiss button hides the status banner.
+  await expect(frame.locator('[data-sheet-tab="Budget"]')).toHaveAttribute("aria-selected", "true");
+  await expect(frame.locator('[data-sheet-tab="Summary"]')).toBeVisible();
+  await frame.getByRole("button", { name: "Dismiss status" }).click();
+  await expect(frame.locator(".task.done")).toHaveCount(0);
+});

@@ -19,6 +19,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const [activeChangeId, setActiveChangeId] = useState<string | null>(null);
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 680px)");
@@ -221,7 +222,19 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
         </div>
       )}
 
-      {task && task.state === "done" && task.summary && <p className="task done">{task.summary}</p>}
+      {task && task.state === "done" && task.summary && dismissedRunId !== task.runId && (
+        <div className="task done row">
+          <span>{task.summary}</span>
+          <button
+            type="button"
+            className="dismiss-btn"
+            aria-label="Dismiss status"
+            onClick={() => setDismissedRunId(task.runId)}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {!doc.snapshot || !grid ? (
         <main className="empty-state">
@@ -290,6 +303,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
             grid={grid}
             changes={doc.changes}
             isLocalFile={isLocalFile}
+            busy={busy}
             selectedCell={selectedCell}
             activeChangeId={activeChangeId}
             highlightedCells={highlightedCells}
@@ -297,6 +311,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
               setSelectedCell(addr);
               if (changeId !== undefined) setActiveChangeId(changeId);
             }}
+            onSelectTab={(tabName) => applyWindowAndPull(tabName, rangeInput)}
             onCommitCell={(addr, raw) => {
               const parsed = parseUserInput(raw);
               const val =

@@ -2,6 +2,7 @@ import { formatCell, indexToCol, parseA1Range, parseCell, rectCells, type GridRe
 import {
   EMPTY_VALUE,
   formatCellValue,
+  type CellDisplayStyle,
   type CellFormat,
   type CellSnapshot,
   type CellValue,
@@ -61,6 +62,10 @@ export interface CellOverlay {
   note: string | null;
   /** Effective format after pending format changes. */
   format: CellFormat;
+  /** Resolved visual styling (effectiveFormat + pending format overlays). */
+  display: CellDisplayStyle;
+  /** True when the cell has a dropdown list/range data validation. */
+  hasDropdown: boolean;
   /** Pending value/clear change touching this cell, if any (most recent). */
   valueChange: Change | null;
   /** Original value before the pending value change, when changed. */
@@ -342,6 +347,8 @@ export function cellOverlayAt(
   let formatted = base?.formatted ?? "";
   let note: string | null = base?.note ?? null;
   let format: CellFormat = base?.format ? { ...base.format } : {};
+  let display: CellDisplayStyle = base?.display ? { ...base.display } : {};
+  const hasDropdown = Boolean(base?.hasDropdown);
   let valueChange: Change | null = null;
   let beforeValue: CellValue | null = null;
   let noteChange: NoteChange | null = null;
@@ -385,12 +392,24 @@ export function cellOverlayAt(
       const rect = parseA1Range(c.range);
       if (virtualRow >= rect.startRow && virtualRow < rect.endRow && virtualCol >= rect.startCol && virtualCol < rect.endCol) {
         format = mergeFormat(format, c.format);
+        display = mergeDisplayWithFormat(display, c.format);
         formatChange = c;
       }
     }
   }
 
-  return { base, value, formatted, note, format, valueChange, beforeValue, noteChange, formatChange, comments, commentChange };
+  return { base, value, formatted, note, format, display, hasDropdown, valueChange, beforeValue, noteChange, formatChange, comments, commentChange };
+}
+
+function mergeDisplayWithFormat(base: CellDisplayStyle, patch: CellFormat): CellDisplayStyle {
+  const out: CellDisplayStyle = { ...base };
+  if (patch.bold !== undefined) out.bold = patch.bold;
+  if (patch.italic !== undefined) out.italic = patch.italic;
+  if (patch.fill !== undefined) {
+    if (patch.fill === null) delete out.fill;
+    else out.fill = patch.fill;
+  }
+  return out;
 }
 
 export function mergeFormat(base: CellFormat, patch: CellFormat): CellFormat {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { formatCell, formatRect, indexToCol, parseCell, rectCols, rectRows, type CellCoord, type GridRect } from "../shared/a1.ts";
 import {
   cellValuesEqual,
@@ -15,10 +15,12 @@ interface GridProps {
   grid: ProjectedGrid;
   changes: Change[];
   isLocalFile: boolean;
+  busy: boolean;
   selectedCell: string;
   activeChangeId: string | null;
   highlightedCells: Set<string>;
   onSelectCell(addr: string, changeId?: string | null): void;
+  onSelectTab(tab: string): void;
   onCommitCell(addr: string, raw: string): void;
   onClearRange(range: string): void;
   onFormatRange(range: string, patch: Record<string, unknown>): void;
@@ -38,6 +40,23 @@ const FILL_SWATCHES = [
   { label: "Yellow", value: "#fef7e0", swatch: "#fef7e0" },
   { label: "Red", value: "#fce8e6", swatch: "#fce8e6" },
 ];
+
+const ROW_HDR_WIDTH = 44;
+const COL_HDR_HEIGHT = 24;
+
+function clamp(n: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, n));
+}
+
+function contrastTextForFill(hex: string): string {
+  const clean = hex.replace(/^#/, "");
+  if (clean.length !== 6) return "#1f1f1f";
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+  return luminance < 140 ? "#ffffff" : "#1f1f1f";
+}
 
 function rawValueForEditor(value: CellValue): string {
   switch (value.kind) {
@@ -63,15 +82,24 @@ function rectFromCoords(a: CellCoord, b: CellCoord): GridRect {
   };
 }
 
+interface MergeSpanInfo {
+  colSpan: number;
+  rowSpan: number;
+  /** When a merge was split at a freeze boundary, the continuation piece inherits the master cell's fill. */
+  masterBaseAddr?: string;
+}
+
 export function Grid({
   snapshot,
   grid,
   changes,
   isLocalFile,
+  busy,
   selectedCell,
   activeChangeId,
   highlightedCells,
   onSelectCell,
+  onSelectTab,
   onCommitCell,
   onClearRange,
   onFormatRange,
@@ -99,10 +127,18 @@ export function Grid({
   const [askOpen, setAskOpen] = useState(false);
   const [askDraft, setAskDraft] = useState("");
   const [asking, setAsking] = useState(false);
+  const [customWidths, setCustomWidths] = useState<Record<number, number>>({});
+  const [measuredFrozenTops, setMeasuredFrozenTops] = useState<number[]>([]);
+
   const cellInputRef = useRef<HTMLInputElement | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
 
-  // Sync external cell selection (e.g. clicking a sidebar card or comment thread), never clobbering an active drag.
+  // Reset per-tab width overrides when switching tabs.
+  useEffect(() => {
+    setCustomWidths({});
+  }, [snapshot.tab, snapshot.sheetId]);
+
   useEffect(() => {
     if (selectedCell === lastEmittedCellRef.current) return;
     lastEmittedCellRef.current = selectedCell;
@@ -215,17 +251,143 @@ export function Grid({
     }
   };
 
-  const visibleDisplayRows = grid.displayRows.filter((dr) => {
-    if (dr.virtualRow !== null) return dr.virtualRow >= bounds.startRow && dr.virtualRow < bounds.endRow;
-    if (dr.origin.kind === "base") return dr.origin.baseRow >= bounds.startRow && dr.origin.baseRow < bounds.endRow;
-    return false;
-  });
+  const visibleDisplayRows = useMemo(
+    () =>
+      grid.displayRows.filter((dr) => {
+        if (dr.virtualRow !== null) return dr.virtualRow >= bounds.startRow && dr.virtualRow < bounds.endRow;
+        if (dr.origin.kind === "base") return dr.origin.baseRow >= bounds.startRow && dr.origin.baseRow < bounds.endRow;
+        return false;
+      }),
+    [grid.displayRows, bounds.startRow, bounds.endRow],
+  );
 
-  const visibleDisplayCols = grid.displayCols.filter((dc) => {
-    if (dc.virtualCol !== null) return dc.virtualCol >= bounds.startCol && dc.virtualCol < bounds.endCol;
-    if (dc.origin.kind === "base") return dc.origin.baseCol >= bounds.startCol && dc.origin.baseCol < bounds.endCol;
-    return false;
-  });
+  const visibleDisplayCols = useMemo(
+    () =>
+      grid.displayCols.filter((dc) => {
+        if (dc.virtualCol !== null) return dc.virtualCol >= bounds.startCol && dc.virtualCol < bounds.endCol;
+        if (dc.origin.kind === "base") return dc.origin.baseCol >= bounds.startCol && dc.origin.baseCol < bounds.endCol;
+        return false;
+      }),
+    [grid.displayCols, bounds.startCol, bounds.endCol],
+  );
+
+  // Frozen rows/cols only apply when the window starts at row 0 / col 0 and no pending row/col op interferes.
+  const hasRowDimChanges = changes.some((c) => c.tab === snapshot.tab && (c.kind === "insertRows" || c.kind === "deleteRows"));
+  const hasColDimChanges = changes.some((c) => c.tab === snapshot.tab && (c.kind === "insertCols" || c.kind === "deleteCols"));
+  const frozenRows = bounds.startRow === 0 && !hasRowDimChanges ? Math.min(snapshot.frozenRows ?? 0, 10) : 0;
+  const frozenCols = bounds.startCol === 0 && !hasColDimChanges ? Math.min(snapshot.frozenCols ?? 0, 8) : 0;
+
+  // Pixel width for each visible column (respecting Sheets columnMetadata + user drag resizes).
+  const colPixelWidths = useMemo(
+    () =>
+      visibleDisplayCols.map((dc) => {
+        if (dc.virtualCol !== null && customWidths[dc.virtualCol] !== undefined) return customWidths[dc.virtualCol]!;
+        if (dc.origin.kind === "base" && snapshot.colWidths?.[dc.origin.baseCol] !== undefined) {
+          return clamp(snapshot.colWidths[dc.origin.baseCol]!, 44, 540);
+        }
+        return 100;
+      }),
+    [visibleDisplayCols, customWidths, snapshot.colWidths],
+  );
+
+  // Cumulative sticky left offsets for frozen columns.
+  const frozenLeftByColIdx = useMemo(() => {
+    const map = new Map<number, number>();
+    let acc = ROW_HDR_WIDTH;
+    visibleDisplayCols.forEach((dc, idx) => {
+      if (dc.virtualCol !== null && dc.virtualCol < frozenCols) {
+        map.set(idx, acc);
+        acc += colPixelWidths[idx]!;
+      }
+    });
+    return map;
+  }, [visibleDisplayCols, frozenCols, colPixelWidths]);
+
+  // Measure actual rendered heights of frozen rows so wrapped frozen headers stack with zero overlap.
+  useLayoutEffect(() => {
+    if (frozenRows === 0 || !tbodyRef.current) {
+      setMeasuredFrozenTops([]);
+      return;
+    }
+    const trs = tbodyRef.current.querySelectorAll<HTMLTableRowElement>("tr[data-frozen-row]");
+    const tops: number[] = [];
+    let acc = COL_HDR_HEIGHT;
+    trs.forEach((tr) => {
+      tops.push(acc);
+      acc += tr.getBoundingClientRect().height || 24;
+    });
+    setMeasuredFrozenTops((prev) =>
+      prev.length === tops.length && prev.every((v, i) => Math.abs(v - tops[i]!) < 0.5) ? prev : tops,
+    );
+  }, [frozenRows, snapshot, visibleDisplayRows, colPixelWidths, changes]);
+
+  // Compute merged cell spans (splitting cleanly across frozenCols/frozenRows boundaries so sticky panes never clip).
+  const { mergeSpans, coveredCells } = useMemo(() => {
+    const spans = new Map<string, MergeSpanInfo>();
+    const covered = new Set<string>();
+    if (!snapshot.merges?.length || hasRowDimChanges || hasColDimChanges) {
+      return { mergeSpans: spans, coveredCells: covered };
+    }
+
+    const rowIdxByBase = new Map<number, number>();
+    visibleDisplayRows.forEach((dr, idx) => {
+      if (dr.virtualRow !== null && dr.origin.kind === "base") rowIdxByBase.set(dr.origin.baseRow, idx);
+    });
+    const colIdxByBase = new Map<number, number>();
+    visibleDisplayCols.forEach((dc, idx) => {
+      if (dc.virtualCol !== null && dc.origin.kind === "base") colIdxByBase.set(dc.origin.baseCol, idx);
+    });
+
+    const registerRect = (startR: number, endR: number, startC: number, endC: number, masterAddr?: string) => {
+      const r0 = Math.max(startR, bounds.startRow);
+      const r1 = Math.min(endR, bounds.endRow);
+      const c0 = Math.max(startC, bounds.startCol);
+      const c1 = Math.min(endC, bounds.endCol);
+      if (r0 >= r1 || c0 >= c1) return;
+      if (!rowIdxByBase.has(r0) || !colIdxByBase.has(c0)) return;
+      const key = `${r0}:${c0}`;
+      spans.set(key, {
+        rowSpan: r1 - r0,
+        colSpan: c1 - c0,
+        ...(masterAddr ? { masterBaseAddr: masterAddr } : {}),
+      });
+      for (let r = r0; r < r1; r++) {
+        for (let c = c0; c < c1; c++) {
+          if (r !== r0 || c !== c0) covered.add(`${r}:${c}`);
+        }
+      }
+    };
+
+    for (const m of snapshot.merges) {
+      const masterAddr = formatCell(m.startRow, m.startCol);
+      const crossesColFreeze = frozenCols > 0 && m.startCol < frozenCols && m.endCol > frozenCols;
+      const crossesRowFreeze = frozenRows > 0 && m.startRow < frozenRows && m.endRow > frozenRows;
+      if (crossesColFreeze && !crossesRowFreeze) {
+        registerRect(m.startRow, m.endRow, m.startCol, frozenCols);
+        registerRect(m.startRow, m.endRow, frozenCols, m.endCol, masterAddr);
+      } else if (crossesRowFreeze && !crossesColFreeze) {
+        registerRect(m.startRow, frozenRows, m.startCol, m.endCol);
+        registerRect(frozenRows, m.endRow, m.startCol, m.endCol, masterAddr);
+      } else if (!crossesColFreeze && !crossesRowFreeze) {
+        registerRect(m.startRow, m.endRow, m.startCol, m.endCol);
+      }
+    }
+
+    return { mergeSpans: spans, coveredCells: covered };
+  }, [snapshot.merges, visibleDisplayRows, visibleDisplayCols, bounds, frozenCols, frozenRows, hasRowDimChanges, hasColDimChanges]);
+
+  const startColResize = (vCol: number, startX: number, initialWidth: number) => {
+    const onMove = (e: MouseEvent) => {
+      const next = clamp(Math.round(initialWidth + (e.clientX - startX)), 44, 600);
+      setCustomWidths((prev) => ({ ...prev, [vCol]: next }));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const submitAsk = async () => {
     const q = askDraft.trim();
@@ -497,6 +659,12 @@ export function Grid({
 
       <div className="table-wrap" ref={tableWrapRef}>
         <table className="sheet-grid" role="grid">
+          <colgroup>
+            <col style={{ width: ROW_HDR_WIDTH }} />
+            {colPixelWidths.map((w, i) => (
+              <col key={i} style={{ width: w }} />
+            ))}
+          </colgroup>
           <thead>
             <tr>
               <th className="corner" />
@@ -517,22 +685,41 @@ export function Grid({
                 const vCol = dc.virtualCol!;
                 const isSelectedCol = vCol >= selection.startCol && vCol < selection.endCol;
                 const isInsertedCol = dc.insertedBy !== null;
+                const isFrozenCol = vCol < frozenCols;
+                const isFreezeColEdge = frozenCols > 0 && vCol === frozenCols - 1;
+                const left = frozenLeftByColIdx.get(cIdx);
                 return (
                   <th
                     key={`col-${vCol}`}
                     scope="col"
                     data-col={indexToCol(vCol)}
                     data-inserted-col-by={dc.insertedBy ?? undefined}
-                    className={`${isSelectedCol ? "col-selected" : ""} ${isInsertedCol ? "inserted-hdr" : ""}`}
+                    className={[
+                      isSelectedCol ? "col-selected" : "",
+                      isInsertedCol ? "inserted-hdr" : "",
+                      isFrozenCol ? "frozen-col-hdr" : "",
+                      isFreezeColEdge ? "freeze-col-edge" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    style={left !== undefined ? { left } : undefined}
                     title={isInsertedCol ? "Pending inserted column" : `Column ${indexToCol(vCol)}`}
                   >
-                    {isInsertedCol ? `+${indexToCol(vCol)}` : indexToCol(vCol)}
+                    <span>{isInsertedCol ? `+${indexToCol(vCol)}` : indexToCol(vCol)}</span>
+                    <span
+                      className="col-resize-handle"
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        startColResize(vCol, e.clientX, colPixelWidths[cIdx]!);
+                      }}
+                    />
                   </th>
                 );
               })}
             </tr>
           </thead>
-          <tbody>
+          <tbody ref={tbodyRef}>
             {visibleDisplayRows.map((dr, rowIdx) => {
               if (dr.deletedBy) {
                 const isActiveDel = activeChangeId === dr.deletedBy;
@@ -563,17 +750,42 @@ export function Grid({
               const isInsertedRow = dr.insertedBy !== null;
               const isActiveIns = isInsertedRow && activeChangeId === dr.insertedBy;
               const isSelectedRow = vRow >= selection.startRow && vRow < selection.endRow;
+              const isFrozenRow = vRow < frozenRows;
+              const isFreezeRowEdge = frozenRows > 0 && vRow === frozenRows - 1;
+              const frozenTop = isFrozenRow ? (measuredFrozenTops[vRow] ?? COL_HDR_HEIGHT + vRow * 24) : undefined;
+              const explicitHeight =
+                dr.origin.kind === "base" && snapshot.rowHeights?.[dr.origin.baseRow] !== undefined
+                  ? clamp(snapshot.rowHeights[dr.origin.baseRow]!, 22, 360)
+                  : undefined;
 
               return (
                 <tr
                   key={`row-${vRow}`}
-                  className={`${isInsertedRow ? "row-inserted" : ""} ${isActiveIns ? "row-active-change" : ""}`}
+                  className={[
+                    isInsertedRow ? "row-inserted" : "",
+                    isActiveIns ? "row-active-change" : "",
+                    isFrozenRow ? "row-frozen" : "",
+                    isFreezeRowEdge ? "freeze-row-edge" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  style={explicitHeight !== undefined ? { height: explicitHeight } : undefined}
                   data-row={vRow + 1}
+                  data-frozen-row={isFrozenRow ? "true" : undefined}
                   data-inserted-by={dr.insertedBy ?? undefined}
                 >
                   <th
                     scope="row"
-                    className={`row-hdr ${isSelectedRow ? "row-selected" : ""} ${isInsertedRow ? "inserted-hdr" : ""}`}
+                    className={[
+                      "row-hdr",
+                      isSelectedRow ? "row-selected" : "",
+                      isInsertedRow ? "inserted-hdr" : "",
+                      isFrozenRow ? "frozen-row-hdr" : "",
+                      isFreezeRowEdge ? "freeze-row-edge" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    style={frozenTop !== undefined ? { top: frozenTop } : undefined}
                     title={isInsertedRow ? "Pending inserted row" : `Row ${vRow + 1}`}
                   >
                     {isInsertedRow ? `+${vRow + 1}` : vRow + 1}
@@ -595,8 +807,13 @@ export function Grid({
                     }
 
                     const col = dc.virtualCol!;
+                    const mergeKey = `${vRow}:${col}`;
+                    if (coveredCells.has(mergeKey)) return null;
+                    const spanInfo = mergeSpans.get(mergeKey);
+
                     const addr = formatCell(vRow, col);
                     const ov = cellOverlayAt(snapshot, grid, changes, vRow, col);
+                    const masterSnap = spanInfo?.masterBaseAddr ? snapshot.cells[spanInfo.masterBaseAddr] : null;
                     const isAnchor = anchor.row === vRow && anchor.col === col;
                     const inSelection =
                       vRow >= selection.startRow &&
@@ -610,6 +827,10 @@ export function Grid({
                     const pendingNote = ov.noteChange !== null;
                     const hasComment = ov.comments.length > 0 || ov.commentChange !== null;
                     const isInsertedCol = dc.insertedBy !== null;
+                    const isFrozenCol = col < frozenCols;
+                    const isFreezeColEdge =
+                      frozenCols > 0 && col + (spanInfo?.colSpan ?? 1) - 1 === frozenCols - 1 && isFrozenCol;
+                    const frozenLeft = frozenLeftByColIdx.get(cIdx);
                     const linkedChangeId =
                       ov.valueChange?.id ??
                       ov.noteChange?.id ??
@@ -618,23 +839,46 @@ export function Grid({
                       dr.insertedBy ??
                       dc.insertedBy;
 
-                    const cellStyle: CSSProperties = {};
-                    if (ov.format.bold) cellStyle.fontWeight = 700;
-                    if (ov.format.italic) cellStyle.fontStyle = "italic";
-                    if (ov.format.fill) cellStyle.backgroundColor = ov.format.fill;
+                    const disp = ov.display;
+                    const fill = disp.fill ?? ov.format.fill ?? masterSnap?.display?.fill ?? masterSnap?.format?.fill;
+                    const textColor = disp.color ?? (fill ? contrastTextForFill(fill) : undefined);
+                    const isWrapped = disp.wrap === "WRAP" || ov.formatted.includes("\n");
+                    const isNumeric =
+                      ov.value.kind === "number" ||
+                      (ov.value.kind === "formula" && /^[\d$€£+\-.,%\s]+$/.test(ov.formatted));
 
-                    const isNumeric = ov.value.kind === "number" || (ov.value.kind === "formula" && /^[\d$€£+\-.,%\s]+$/.test(ov.formatted));
+                    const cellStyle: CSSProperties = {};
+                    if (disp.bold ?? ov.format.bold) cellStyle.fontWeight = 700;
+                    if (disp.italic ?? ov.format.italic) cellStyle.fontStyle = "italic";
+                    if (disp.underline && disp.strikethrough) cellStyle.textDecoration = "underline line-through";
+                    else if (disp.underline) cellStyle.textDecoration = "underline";
+                    else if (disp.strikethrough) cellStyle.textDecoration = "line-through";
+                    if (disp.fontSize) cellStyle.fontSize = `${Math.round(disp.fontSize * 1.25)}px`;
+                    if (fill && !pendingVal) cellStyle.backgroundColor = fill;
+                    if (textColor && !pendingVal) cellStyle.color = textColor;
+                    if (disp.hAlign) cellStyle.textAlign = disp.hAlign.toLowerCase() as CSSProperties["textAlign"];
+                    if (disp.vAlign) cellStyle.verticalAlign = disp.vAlign.toLowerCase() as CSSProperties["verticalAlign"];
+                    if (frozenTop !== undefined) cellStyle.top = frozenTop;
+                    if (frozenLeft !== undefined) cellStyle.left = frozenLeft;
+
                     const classes = [
                       "cell",
                       isAnchor ? "selected" : "",
                       inSelection && isMultiCell ? "in-selection" : "",
                       isHighlighted ? "highlighted" : "",
                       isInsertedCol ? "col-inserted" : "",
+                      isFrozenRow ? "frozen-row-cell" : "",
+                      isFrozenCol ? "frozen-col-cell" : "",
+                      isFrozenRow && isFrozenCol ? "frozen-corner-cell" : "",
+                      isFreezeColEdge ? "freeze-col-edge" : "",
+                      isFreezeRowEdge ? "freeze-row-edge" : "",
+                      isWrapped ? "cell-wrap" : "",
+                      ov.hasDropdown ? "has-dropdown" : "",
                       pendingVal ? "pending-value" : "",
                       pendingVal && ov.valueChange?.author === "you" ? "pending-yours" : "",
                       pendingFmt ? "pending-format" : "",
                       pendingNote ? "pending-note" : "",
-                      isNumeric ? "num" : "",
+                      !disp.hAlign && isNumeric ? "num" : "",
                     ]
                       .filter(Boolean)
                       .join(" ");
@@ -654,6 +898,8 @@ export function Grid({
                       <td
                         key={`c-${col}`}
                         data-cell={addr}
+                        colSpan={spanInfo && spanInfo.colSpan > 1 ? spanInfo.colSpan : undefined}
+                        rowSpan={spanInfo && spanInfo.rowSpan > 1 ? spanInfo.rowSpan : undefined}
                         tabIndex={isAnchor ? 0 : -1}
                         className={classes}
                         style={cellStyle}
@@ -680,6 +926,11 @@ export function Grid({
                           <span className={`comment-corner ${ov.commentChange ? "pending" : ""}`} />
                         ) : (
                           ov.note && <span className={`note-corner ${pendingNote ? "pending" : ""}`} />
+                        )}
+                        {ov.hasDropdown && !isEditing && (
+                          <span className="dropdown-arrow" aria-hidden="true">
+                            ▾
+                          </span>
                         )}
                         {isEditing ? (
                           <input
@@ -712,6 +963,30 @@ export function Grid({
           </tbody>
         </table>
       </div>
+
+      {snapshot.tabs.length > 0 && (
+        <div className="sheet-tabs" role="tablist" aria-label="Sheet tabs">
+          {snapshot.tabs.map((t) => {
+            const active = t.title === snapshot.tab;
+            return (
+              <button
+                key={t.sheetId}
+                type="button"
+                role="tab"
+                data-sheet-tab={t.title}
+                aria-selected={active}
+                disabled={busy}
+                className={`sheet-tab ${active ? "active" : ""}`}
+                onClick={() => {
+                  if (!active) onSelectTab(t.title);
+                }}
+              >
+                {t.title}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }

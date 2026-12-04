@@ -1,6 +1,7 @@
 import { formatCell, parseA1Range, type GridRect } from "./a1.ts";
 import {
   EMPTY_VALUE,
+  type CellDisplayStyle,
   type CellFormat,
   type CellSnapshot,
   type CellValue,
@@ -12,7 +13,7 @@ import {
 
 export const METADATA_FIELDS = "properties(title,locale),sheets.properties(sheetId,title,gridProperties)";
 export const GRID_FIELDS =
-  "properties(title,locale),comments,sheets(properties(sheetId,title,gridProperties),commentAnchors,data(startRow,startColumn,rowData.values(userEnteredValue,effectiveValue,formattedValue,note,userEnteredFormat(textFormat(bold,italic),numberFormat,backgroundColorStyle,backgroundColor))))";
+  "properties(title,locale),comments,sheets(properties(sheetId,title,gridProperties),merges,commentAnchors,data(startRow,startColumn,rowMetadata.pixelSize,columnMetadata.pixelSize,rowData.values(userEnteredValue,effectiveValue,formattedValue,note,dataValidation.condition.type,userEnteredFormat(textFormat(bold,italic),numberFormat,backgroundColorStyle,backgroundColor),effectiveFormat(textFormat(bold,italic,strikethrough,underline,fontSize,foregroundColorStyle,foregroundColor),backgroundColorStyle,backgroundColor,wrapStrategy,horizontalAlignment,verticalAlignment))))";
 
 export interface GoogleRgbColor {
   red?: number;
@@ -27,17 +28,32 @@ export interface GoogleExtendedValue {
   formulaValue?: string;
 }
 
+export interface GoogleCellFormat {
+  textFormat?: {
+    bold?: boolean;
+    italic?: boolean;
+    strikethrough?: boolean;
+    underline?: boolean;
+    fontSize?: number;
+    foregroundColorStyle?: { rgbColor?: GoogleRgbColor };
+    foregroundColor?: GoogleRgbColor;
+  };
+  numberFormat?: { type?: string; pattern?: string };
+  backgroundColorStyle?: { rgbColor?: GoogleRgbColor };
+  backgroundColor?: GoogleRgbColor;
+  wrapStrategy?: string;
+  horizontalAlignment?: string;
+  verticalAlignment?: string;
+}
+
 export interface GoogleCellData {
   userEnteredValue?: GoogleExtendedValue;
   effectiveValue?: GoogleExtendedValue;
   formattedValue?: string;
   note?: string;
-  userEnteredFormat?: {
-    textFormat?: { bold?: boolean; italic?: boolean };
-    numberFormat?: { type?: string; pattern?: string };
-    backgroundColorStyle?: { rgbColor?: GoogleRgbColor };
-    backgroundColor?: GoogleRgbColor;
-  };
+  dataValidation?: { condition?: { type?: string } };
+  userEnteredFormat?: GoogleCellFormat;
+  effectiveFormat?: GoogleCellFormat;
 }
 
 export interface GoogleCommentAnchor {
@@ -66,16 +82,32 @@ export interface GoogleCommentThread {
   status?: string;
 }
 
+export interface GoogleGridRange {
+  sheetId?: number;
+  startRowIndex?: number;
+  endRowIndex?: number;
+  startColumnIndex?: number;
+  endColumnIndex?: number;
+}
+
 export interface GoogleSheetData {
   properties: {
     sheetId: number;
     title: string;
-    gridProperties?: { rowCount?: number; columnCount?: number };
+    gridProperties?: {
+      rowCount?: number;
+      columnCount?: number;
+      frozenRowCount?: number;
+      frozenColumnCount?: number;
+    };
   };
+  merges?: GoogleGridRange[];
   commentAnchors?: GoogleCommentAnchor[];
   data?: Array<{
     startRow?: number;
     startColumn?: number;
+    rowMetadata?: Array<{ pixelSize?: number }>;
+    columnMetadata?: Array<{ pixelSize?: number }>;
     rowData?: Array<{ values?: GoogleCellData[] }>;
   }>;
 }
@@ -89,12 +121,23 @@ export interface GoogleSpreadsheetResponse {
 
 export function rgbToHex(rgb?: GoogleRgbColor): string | null {
   if (!rgb) return null;
+  if (rgb.red === undefined && rgb.green === undefined && rgb.blue === undefined) return null;
   const r = Math.round((rgb.red ?? 0) * 255);
   const g = Math.round((rgb.green ?? 0) * 255);
   const b = Math.round((rgb.blue ?? 0) * 255);
   // Google Sheets uses pure white (#ffffff) as the default unstyled cell background.
   if (r === 255 && g === 255 && b === 255) return null;
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+}
+
+/** Converts a text foreground RGB colour (keeping white #ffffff, skipping default black {} / #000000). */
+export function textRgbToHex(rgb?: GoogleRgbColor): string | null {
+  if (!rgb) return null;
   if (rgb.red === undefined && rgb.green === undefined && rgb.blue === undefined) return null;
+  const r = Math.round((rgb.red ?? 0) * 255);
+  const g = Math.round((rgb.green ?? 0) * 255);
+  const b = Math.round((rgb.blue ?? 0) * 255);
+  if (r === 0 && g === 0 && b === 0) return null;
   return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
 }
 
@@ -116,7 +159,7 @@ function extendedToCellValue(v?: GoogleExtendedValue): CellValue {
   return EMPTY_VALUE;
 }
 
-function parseCellFormat(fmt?: GoogleCellData["userEnteredFormat"]): CellFormat | undefined {
+function parseCellFormat(fmt?: GoogleCellFormat): CellFormat | undefined {
   if (!fmt) return undefined;
   const out: CellFormat = {};
   if (fmt.textFormat?.bold) out.bold = true;
@@ -128,6 +171,31 @@ function parseCellFormat(fmt?: GoogleCellData["userEnteredFormat"]): CellFormat 
   }
   const fill = rgbToHex(fmt.backgroundColorStyle?.rgbColor ?? fmt.backgroundColor);
   if (fill) out.fill = fill;
+  return Object.keys(out).length ? out : undefined;
+}
+
+function parseDisplayStyle(eff?: GoogleCellFormat, user?: GoogleCellFormat): CellDisplayStyle | undefined {
+  const src = eff ?? user;
+  if (!src) return undefined;
+  const out: CellDisplayStyle = {};
+  const fill = rgbToHex(src.backgroundColorStyle?.rgbColor ?? src.backgroundColor ?? user?.backgroundColorStyle?.rgbColor ?? user?.backgroundColor);
+  if (fill) out.fill = fill;
+  const color = textRgbToHex(src.textFormat?.foregroundColorStyle?.rgbColor ?? src.textFormat?.foregroundColor);
+  if (color) out.color = color;
+  if (src.textFormat?.bold ?? user?.textFormat?.bold) out.bold = true;
+  if (src.textFormat?.italic ?? user?.textFormat?.italic) out.italic = true;
+  if (src.textFormat?.underline) out.underline = true;
+  if (src.textFormat?.strikethrough) out.strikethrough = true;
+  if (src.textFormat?.fontSize && src.textFormat.fontSize !== 10) out.fontSize = src.textFormat.fontSize;
+  if (src.wrapStrategy === "WRAP" || src.wrapStrategy === "CLIP" || src.wrapStrategy === "OVERFLOW_CELL") {
+    out.wrap = src.wrapStrategy;
+  }
+  if (src.horizontalAlignment === "LEFT" || src.horizontalAlignment === "CENTER" || src.horizontalAlignment === "RIGHT") {
+    out.hAlign = src.horizontalAlignment;
+  }
+  if (src.verticalAlignment === "TOP" || src.verticalAlignment === "MIDDLE" || src.verticalAlignment === "BOTTOM") {
+    out.vAlign = src.verticalAlignment;
+  }
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -154,10 +222,24 @@ export function snapshotOf(
 
   const rect: GridRect = parseA1Range(requestedRange);
   const cells: Record<string, CellSnapshot> = {};
+  const colWidths: Record<number, number> = {};
+  const rowHeights: Record<number, number> = {};
 
   for (const grid of target.data ?? []) {
     const startRow = grid.startRow ?? rect.startRow;
     const startCol = grid.startColumn ?? rect.startCol;
+
+    (grid.columnMetadata ?? []).forEach((meta, idx) => {
+      if (typeof meta?.pixelSize === "number" && meta.pixelSize > 0) {
+        colWidths[startCol + idx] = Math.round(meta.pixelSize);
+      }
+    });
+    (grid.rowMetadata ?? []).forEach((meta, idx) => {
+      if (typeof meta?.pixelSize === "number" && meta.pixelSize > 0 && meta.pixelSize !== 21) {
+        rowHeights[startRow + idx] = Math.round(meta.pixelSize);
+      }
+    });
+
     const rows = grid.rowData ?? [];
     for (let r = 0; r < rows.length; r++) {
       const values = rows[r]?.values ?? [];
@@ -167,13 +249,36 @@ export function snapshotOf(
         const input = extendedToCellValue(cell.userEnteredValue);
         const note = cell.note ? cell.note : undefined;
         const format = parseCellFormat(cell.userEnteredFormat);
+        const display = parseDisplayStyle(cell.effectiveFormat, cell.userEnteredFormat);
+        const dvType = cell.dataValidation?.condition?.type;
+        const hasDropdown = dvType === "ONE_OF_LIST" || dvType === "ONE_OF_RANGE";
         const formatted = cell.formattedValue ?? (input.kind === "empty" ? "" : input.kind === "formula" ? input.formula : String(input.value));
-        if (input.kind === "empty" && !note && !format) continue;
+        if (input.kind === "empty" && !note && !format && !display && !hasDropdown) continue;
         const snap: CellSnapshot = { input, formatted };
         if (note) snap.note = note;
         if (format) snap.format = format;
+        if (display) snap.display = display;
+        if (hasDropdown) snap.hasDropdown = true;
         cells[formatCell(startRow + r, startCol + c)] = snap;
       }
+    }
+  }
+
+  const merges: GridRect[] = [];
+  for (const m of target.merges ?? []) {
+    if (
+      m.startRowIndex !== undefined &&
+      m.endRowIndex !== undefined &&
+      m.startColumnIndex !== undefined &&
+      m.endColumnIndex !== undefined &&
+      (m.endRowIndex - m.startRowIndex > 1 || m.endColumnIndex - m.startColumnIndex > 1)
+    ) {
+      merges.push({
+        startRow: m.startRowIndex,
+        endRow: m.endRowIndex,
+        startCol: m.startColumnIndex,
+        endCol: m.endColumnIndex,
+      });
     }
   }
 
@@ -205,6 +310,9 @@ export function snapshotOf(
     });
   }
 
+  const frozenRows = target.properties.gridProperties?.frozenRowCount ?? 0;
+  const frozenCols = target.properties.gridProperties?.frozenColumnCount ?? 0;
+
   return {
     title,
     locale,
@@ -216,5 +324,10 @@ export function snapshotOf(
     range: rect,
     cells,
     comments,
+    ...(merges.length > 0 ? { merges } : {}),
+    ...(frozenRows > 0 ? { frozenRows } : {}),
+    ...(frozenCols > 0 ? { frozenCols } : {}),
+    ...(Object.keys(colWidths).length > 0 ? { colWidths } : {}),
+    ...(Object.keys(rowHeights).length > 0 ? { rowHeights } : {}),
   };
 }

@@ -389,4 +389,38 @@ describe("Google Sheets document & operations", () => {
     expect(JSON.stringify(undoDel.requests)).toContain('"numberValue":10.5');
     expect(JSON.stringify(undoDel.requests)).toContain('"formulaValue":"=SUM(B2:B3)"');
   });
+
+  test("snapshotOf parses merges, frozen panes, pixel sizes, effectiveFormat, and dropdowns", () => {
+    const resp = sampleGoogleResponse();
+    resp.sheets![0]!.properties.gridProperties = {
+      rowCount: 100,
+      columnCount: 30,
+      frozenRowCount: 2,
+      frozenColumnCount: 3,
+    };
+    resp.sheets![0]!.merges = [{ sheetId: 42, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 4 }];
+    resp.sheets![0]!.data![0]!.columnMetadata = [{ pixelSize: 64 }, { pixelSize: 180 }];
+    resp.sheets![0]!.data![0]!.rowMetadata = [{ pixelSize: 28 }, { pixelSize: 60 }];
+    resp.sheets![0]!.data![0]!.rowData![1]!.values![0]!.effectiveFormat = {
+      backgroundColorStyle: { rgbColor: { red: 0.85, green: 0.92, blue: 0.83 } },
+      textFormat: { foregroundColorStyle: { rgbColor: { red: 0.07, green: 0.45, blue: 0.2 } }, bold: true },
+      wrapStrategy: "WRAP",
+      verticalAlignment: "TOP",
+    };
+    resp.sheets![0]!.data![0]!.rowData![1]!.values![0]!.dataValidation = { condition: { type: "ONE_OF_LIST" } };
+
+    const snap = snapshotOf(resp, resp, "A1:AZ200", "ana@example.com", 1000);
+    expect(snap.frozenRows).toBe(2);
+    expect(snap.frozenCols).toBe(3);
+    expect(snap.merges).toEqual([{ startRow: 0, endRow: 1, startCol: 0, endCol: 4 }]);
+    expect(snap.colWidths).toEqual({ 0: 64, 1: 180 });
+    expect(snap.rowHeights).toEqual({ 0: 28, 1: 60 });
+    expect(snap.cells["A2"]?.display?.wrap).toBe("WRAP");
+    expect(snap.cells["A2"]?.display?.vAlign).toBe("TOP");
+    expect(snap.cells["A2"]?.display?.color).toBe("#127333");
+    expect(snap.cells["A2"]?.display?.fill).toBe("#d9ebd4");
+    expect(snap.cells["A2"]?.hasDropdown).toBe(true);
+    // Conditional formatting stays in `display`, not `format`, so Send conflict checks stay clean.
+    expect(snap.cells["A2"]?.format).toBeUndefined();
+  });
 });

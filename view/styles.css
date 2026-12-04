@@ -159,6 +159,21 @@ textarea {
 .task.done {
   background: light-dark(#e6f4ea, #162b1d);
   color: light-dark(#137333, #81c995);
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.dismiss-btn {
+  border: none;
+  background: transparent;
+  padding: 0 6px;
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0.7;
+}
+
+.dismiss-btn:hover {
+  opacity: 1;
 }
 
 .task.running {
@@ -306,39 +321,61 @@ textarea {
 }
 
 .sheet-grid {
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   table-layout: fixed;
   width: max-content;
   min-width: 100%;
   user-select: none;
+  font-family: Arial, system-ui, -apple-system, sans-serif;
+  font-size: 12.5px;
+  line-height: 1.35;
 }
 
 .sheet-grid th,
 .sheet-grid td {
-  border: 1px solid light-dark(#e0e0e0, #33363b);
-  height: 28px;
-  padding: 0 6px;
+  border-right: 1px solid light-dark(#e2e3e3, #33363b);
+  border-bottom: 1px solid light-dark(#e2e3e3, #33363b);
+  height: 24px;
+  padding: 2px 6px;
   vertical-align: middle;
 }
 
 .sheet-grid thead th {
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 5;
   background: light-dark(#f8f9fa, #242629);
   color: light-dark(#5f6368, #9aa0a6);
   font-weight: 500;
-  font-size: 12px;
-  min-width: 96px;
+  font-size: 11.5px;
+  height: 24px;
   text-align: center;
   user-select: none;
 }
 
+.sheet-grid thead th.frozen-col-hdr {
+  z-index: 7;
+}
+
 .sheet-grid thead th.corner {
   left: 0;
-  z-index: 3;
-  min-width: 44px;
+  z-index: 8;
   width: 44px;
+}
+
+.col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -2px;
+  width: 5px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 2;
+}
+
+.col-resize-handle:hover {
+  background: light-dark(#1a73e8, #8ab4f8);
 }
 
 .sheet-grid th.col-selected,
@@ -351,26 +388,106 @@ textarea {
 .sheet-grid th.row-hdr {
   position: sticky;
   left: 0;
-  z-index: 1;
+  z-index: 3;
   width: 44px;
-  min-width: 44px;
   text-align: center;
   background: light-dark(#f8f9fa, #242629);
   color: light-dark(#5f6368, #9aa0a6);
   font-weight: 500;
-  font-size: 12px;
+  font-size: 11.5px;
   user-select: none;
+}
+
+.sheet-grid th.frozen-row-hdr {
+  z-index: 6;
 }
 
 .sheet-grid td.cell {
   position: relative;
-  max-width: 240px;
-  min-width: 96px;
+  background: light-dark(#fff, #1a1b1e);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: cell;
   outline: none;
+}
+
+.sheet-grid td.cell.cell-wrap {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  text-overflow: clip;
+  vertical-align: top;
+  padding: 3px 6px;
+}
+
+.sheet-grid td.cell.has-dropdown {
+  padding-right: 16px;
+}
+
+.dropdown-arrow {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  font-size: 10px;
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.sheet-grid td.frozen-col-cell {
+  position: sticky;
+  z-index: 2;
+}
+
+.sheet-grid td.frozen-row-cell {
+  position: sticky;
+  z-index: 4;
+}
+
+.sheet-grid td.frozen-corner-cell {
+  position: sticky;
+  z-index: 6;
+}
+
+.sheet-grid .freeze-col-edge {
+  border-right: 2px solid light-dark(#b0b5bc, #5f6368) !important;
+}
+
+.sheet-grid .freeze-row-edge {
+  border-bottom: 2px solid light-dark(#b0b5bc, #5f6368) !important;
+}
+
+.sheet-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  border-top: 1px solid light-dark(#dadce0, #3c4043);
+  background: light-dark(#f8f9fa, #202124);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.sheet-tab {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  padding: 3px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: light-dark(#444746, #bdc1c6);
+}
+
+.sheet-tab:hover:not(:disabled) {
+  background: light-dark(#e8eaed, #2f3136);
+}
+
+.sheet-tab.active {
+  background: light-dark(#e6f4ea, #1e3a29);
+  border-color: light-dark(#ceead6, #2d593c);
+  color: light-dark(#137333, #81c995);
+  font-weight: 600;
 }
 
 .sheet-grid td.cell.num {
