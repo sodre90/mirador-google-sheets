@@ -1,7 +1,7 @@
 import type { AppTask, AppTaskContext } from "../mirador/api.ts";
-import { formatQualifiedRange, formatRect } from "../shared/a1.ts";
+import { formatQualifiedRange, formatRect, indexToCol } from "../shared/a1.ts";
 import { snapshotOf } from "../shared/convert.ts";
-import type { GoogleSheet, Snapshot } from "../shared/document.ts";
+import { DEFAULT_RANGE, type GoogleSheet, type LastSend, type Snapshot, type TabMeta } from "../shared/document.ts";
 import { planPush, planUndoSend } from "../shared/push.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
@@ -18,10 +18,19 @@ import { applyBatchToXlsx, readXlsxSnapshot } from "./xlsx.ts";
 
 const NOBODY_SIGNED_IN = `No Google account is signed in yet: sign in with ${SIGN_IN} in the view.`;
 
+function wholeRangeForTab(tabs: TabMeta[], tabTitle: string): string {
+  const meta = tabs.find((t) => t.title === tabTitle);
+  if (!meta) return DEFAULT_RANGE;
+  const cols = Math.max(1, Math.min(meta.columnCount, 52));
+  const rows = Math.max(1, Math.min(meta.rowCount, 500));
+  return `A1:${indexToCol(cols - 1)}${rows}`;
+}
+
 async function read(
   document: GoogleSheet,
   signal: AbortSignal,
   tabOverride?: string | null,
+  rangeOverride?: string,
 ): Promise<{ snapshot: Snapshot; token: string }> {
   if (!document.spreadsheetId) {
     throw new Error('No sheet is linked yet: apply { "op": "link", "url": "<the sheet\'s address>" } first.');
@@ -32,7 +41,8 @@ async function read(
   const ordered = last && accounts.includes(last) ? [last, ...accounts.filter((a) => a !== last)] : accounts;
   const refusals: string[] = [];
   const targetTab = tabOverride !== undefined ? tabOverride : document.window.tab;
-  const qualifiedRange = formatQualifiedRange(targetTab, document.window.range);
+  const targetRange = rangeOverride ?? document.window.range;
+  const qualifiedRange = formatQualifiedRange(targetTab, targetRange);
 
   for (const account of ordered) {
     let token: string;
@@ -47,7 +57,7 @@ async function read(
         getMetadata(token, document.spreadsheetId, signal),
         getSpreadsheetRange(token, document.spreadsheetId, qualifiedRange, signal),
       ]);
-      const snapshot = snapshotOf(grid, meta, document.window.range, account, Date.now());
+      const snapshot = snapshotOf(grid, meta, targetRange, account, Date.now());
       return { snapshot, token };
     } catch (error) {
       if (!(error instanceof GoogleError) || ![401, 403, 404].includes(error.status)) throw error;
@@ -89,47 +99,72 @@ export const push: AppTask<GoogleSheet> = {
     }
 
     progress(null, `Checking ${dest} for conflicts`);
-    let fresh: Snapshot;
+    const activeTab = document.snapshot.tab;
+    const approvedTabs = [...new Set(document.changes.filter((c) => c.approved).map((c) => c.tab))];
+    const allRequests: unknown[] = [];
+    const perTabXlsx: Array<{ tab: string; requests: unknown[] }> = [];
+    const allSent: string[] = [];
+    const allProblems: Record<string, string> = {};
     let token: string | null = null;
-    if (document.localFile) {
-      fresh = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), document.snapshot.tab);
-    } else {
-      const res = await read(document, signal);
-      fresh = res.snapshot;
-      token = res.token;
+    let activeFresh: Snapshot | null = null;
+    let lastSend: LastSend | null = null;
+
+    for (const tabName of approvedTabs) {
+      const isCurrentTab = tabName === activeTab;
+      const tabRange = isCurrentTab ? formatRect(document.snapshot.range) : wholeRangeForTab(document.snapshot.tabs, tabName);
+      let fresh: Snapshot;
+      if (document.localFile) {
+        fresh = await readXlsxSnapshot(file(document.localFile), { tab: tabName, range: tabRange }, Date.now(), tabName);
+      } else {
+        const res = await read(document, signal, tabName, tabRange);
+        fresh = res.snapshot;
+        token = res.token;
+      }
+      if (isCurrentTab) activeFresh = fresh;
+
+      const plan = planPush(isCurrentTab ? document : { ...document, snapshot: fresh }, fresh);
+      allSent.push(...plan.sent);
+      Object.assign(allProblems, plan.problems);
+      if (plan.requests.length > 0) {
+        allRequests.push(...plan.requests);
+        perTabXlsx.push({ tab: tabName, requests: plan.requests });
+      }
+      if (plan.lastSend && approvedTabs.length === 1) {
+        lastSend = plan.lastSend;
+      }
     }
 
-    const plan = planPush(document, fresh);
-
-    let latest = fresh;
-    if (plan.requests.length > 0) {
-      progress(null, `${document.localFile ? "Saving" : "Sending"} ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"}`);
+    let latest = activeFresh ?? document.snapshot;
+    if (allRequests.length > 0) {
+      progress(null, `${document.localFile ? "Saving" : "Sending"} ${allSent.length} change${allSent.length === 1 ? "" : "s"}`);
       if (document.localFile) {
-        await applyBatchToXlsx(file(document.localFile), fresh.tab, plan.requests);
+        for (const item of perTabXlsx) {
+          await applyBatchToXlsx(file(document.localFile), item.tab, item.requests);
+        }
         progress(null, `Reading updated ${document.localFile}`);
-        latest = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), fresh.tab);
+        latest = await readXlsxSnapshot(file(document.localFile), document.window, Date.now(), activeTab);
       } else {
-        await batchUpdate(token!, document.spreadsheetId!, plan.requests, signal);
+        await batchUpdate(token!, document.spreadsheetId!, allRequests, signal);
         progress(null, "Reading the updated sheet");
         try {
-          ({ snapshot: latest } = await read(document, signal));
+          ({ snapshot: latest } = await read(document, signal, activeTab, formatRect(document.snapshot.range)));
         } catch {
           // The batchUpdate succeeded even if the follow-up read failed; keep the last known snapshot.
         }
       }
     }
 
-    await apply({ op: "pushed", snapshot: latest, sent: plan.sent, problems: plan.problems, lastSend: plan.lastSend });
+    await apply({ op: "pushed", snapshot: latest, sent: allSent, problems: allProblems, lastSend });
 
     const verb = document.localFile ? "Saved" : "Sent";
-    const problemCount = Object.keys(plan.problems).length;
-    if (plan.sent.length === 0 && problemCount > 0) {
+    const problemCount = Object.keys(allProblems).length;
+    if (allSent.length === 0 && problemCount > 0) {
       return `Nothing ${verb.toLowerCase()}: ${problemCount} change${problemCount === 1 ? "" : "s"} conflicted with newer edits in ${dest} and stayed pending.`;
     }
     if (problemCount > 0) {
-      return `${verb} ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"}; ${problemCount} conflicted and stayed pending.`;
+      return `${verb} ${allSent.length} change${allSent.length === 1 ? "" : "s"}; ${problemCount} conflicted and stayed pending.`;
     }
-    return `${verb} ${plan.sent.length} change${plan.sent.length === 1 ? "" : "s"} to ${dest}.`;
+    return `${verb} ${allSent.length} change${allSent.length === 1 ? "" : "s"} to ${dest}.`;
   },
 };
 

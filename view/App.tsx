@@ -30,12 +30,29 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
   const [scrollRequest, setScrollRequest] = useState<{ cell: string; changeId?: string | null; seq: number } | null>(null);
   const pendingTabScrollRef = useRef<{ tab: string; cell: string; changeId?: string | null } | null>(null);
+  const pendingPullRef = useRef<
+    | { kind: "window"; tab: string | null; range: string }
+    | { kind: "link"; url: string }
+    | null
+  >(null);
   const scrollSeqRef = useRef(1);
 
   const requestScroll = (cell: string, changeId?: string | null) => {
     setSelectedCell(cell);
     setScrollRequest({ cell, changeId, seq: scrollSeqRef.current++ });
   };
+
+  useEffect(() => {
+    const pending = pendingPullRef.current;
+    if (!pending) return;
+    if (pending.kind === "window" && doc.window.tab === pending.tab && doc.window.range === pending.range) {
+      pendingPullRef.current = null;
+      window.mirador.run("pull");
+    } else if (pending.kind === "link" && doc.url === pending.url && doc.spreadsheetId) {
+      pendingPullRef.current = null;
+      window.mirador.run("pull");
+    }
+  }, [doc.window.tab, doc.window.range, doc.url, doc.spreadsheetId]);
 
   useEffect(() => {
     const pending = pendingTabScrollRef.current;
@@ -109,13 +126,27 @@ export function App({ state }: { state: AppDocumentState<GoogleSheet> }) {
   const applyLinkAndPull = () => {
     const trimmed = urlInput.trim();
     if (!trimmed) return;
+    if (doc.url === trimmed && doc.spreadsheetId) {
+      window.mirador.run("pull");
+      return;
+    }
+    pendingPullRef.current = { kind: "link", url: trimmed };
     window.mirador.apply({ op: "link", url: trimmed, range: rangeInput.trim() || undefined });
-    window.mirador.run("pull");
   };
 
   const applyWindowAndPull = (tab: string | null, range: string) => {
-    window.mirador.apply({ op: "window", tab, range });
-    window.mirador.run("pull");
+    let normRange = range.trim() || DEFAULT_RANGE;
+    try {
+      normRange = formatRect(parseA1Range(normRange));
+    } catch {
+      // Let the host's apply() report the invalid range error.
+    }
+    if (doc.window.tab === tab && doc.window.range === normRange) {
+      window.mirador.run("pull");
+      return;
+    }
+    pendingPullRef.current = { kind: "window", tab, range: normRange };
+    window.mirador.apply({ op: "window", tab, range: normRange });
   };
 
   const loadWholeSheet = (tabName?: string | null) => {

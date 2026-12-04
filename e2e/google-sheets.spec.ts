@@ -103,6 +103,16 @@ function startGoogle(): Promise<string> {
         google.batches.push(JSON.parse(body));
         response.end(JSON.stringify({ spreadsheetId: google.spreadsheet.spreadsheetId, replies: [] }));
       } else {
+        const parsed = new globalThis.URL(request.url ?? "/", "http://127.0.0.1");
+        const ranges = parsed.searchParams.get("ranges");
+        if (ranges && ranges.includes("!") && google.spreadsheet.sheets) {
+          const rawTab = ranges.split("!")[0]!.replace(/^'|'$/g, "").replace(/''/g, "'");
+          const match = google.spreadsheet.sheets.find((s) => s.properties.title === rawTab);
+          if (match) {
+            response.end(JSON.stringify({ ...google.spreadsheet, sheets: [match] }));
+            return;
+          }
+        }
         response.end(JSON.stringify(google.spreadsheet));
       }
     });
@@ -586,4 +596,56 @@ test("clicking a change in To send scrolls it into view, skips fake (cleared) on
   await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
   await frame.getByRole("button", { name: "Whole sheet" }).click();
   await expect(frame.getByLabel("Window range")).toHaveValue("A1:Z100");
+});
+
+test("switching tabs via bottom tab bar or cross-tab change card loads the target tab, and Send pushes across multiple tabs", async ({ page }) => {
+  google.spreadsheet.sheets!.push({
+    properties: { sheetId: 99, title: "Summary", gridProperties: { rowCount: 50, columnCount: 10 } },
+    data: [
+      {
+        startRow: 0,
+        startColumn: 0,
+        rowData: [
+          { values: [{ userEnteredValue: { stringValue: "Q4 Summary" }, formattedValue: "Q4 Summary" }] },
+          { values: [{ userEnteredValue: { stringValue: "Status" }, formattedValue: "Status" }] },
+        ],
+      },
+    ],
+  });
+
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-sheets", file: "multi-tab.gsheet" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  // Propose c1 on Budget (B2).
+  await tool(conv, "apply", { op: { op: "set", cell: "B2", value: 99 } });
+
+  const frame = view(page);
+  await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
+
+  // Click Summary in the bottom tab bar -> actually switches to Summary and shows Q4 Summary!
+  await frame.locator('[data-sheet-tab="Summary"]').click();
+  await expect(frame.locator('[data-sheet-tab="Summary"]')).toHaveAttribute("aria-selected", "true");
+  await expect(frame.locator('[data-cell="A1"]')).toHaveText("Q4 Summary");
+
+  // Propose c2 on Summary (B1).
+  await tool(conv, "apply", { op: { op: "set", cell: "B1", value: "Green" } });
+
+  // Clicking c1 (on Budget, while viewing Summary) switches back to Budget and highlights B2!
+  await expect(frame.locator('[data-change-id="c1"] .tab-chip')).toHaveText("Budget");
+  await frame.locator('[data-change-id="c1"]').click();
+  await expect(frame.locator('[data-sheet-tab="Budget"]')).toHaveAttribute("aria-selected", "true");
+  await expect(frame.locator('[data-cell="A2"]')).toHaveText("Apples");
+  await expect(frame.locator('[data-cell="B2"]')).toHaveClass(/highlighted/);
+
+  // Approve both cross-tab changes and Send -> one batchUpdate sends BOTH sheetId 42 (Budget) and sheetId 99 (Summary)!
+  await frame.getByRole("button", { name: "Approve all" }).click();
+  await frame.getByRole("button", { name: /Send to Google Sheets \(2\)/ }).click();
+  await expect(frame.locator(".task.done")).toContainText("Sent 2 changes");
+  expect(google.batches).toHaveLength(1);
+  const batchJson = JSON.stringify(google.batches[0]!.requests);
+  expect(batchJson).toContain('"sheetId":42');
+  expect(batchJson).toContain('"sheetId":99');
+  expect(batchJson).toContain('"stringValue":"Green"');
 });
