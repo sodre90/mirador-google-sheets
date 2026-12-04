@@ -2,10 +2,24 @@
   "name": "google-sheets",
   "title": "Google Sheets",
   "icon": "icon.svg",
-  "tagline": "Edit Google Sheets with your agent, approve each change, and send when ready",
-  "description": "Opens a Google Sheet in a canvas tab. Your agent reads the cells, proposes values, formulas, notes, row inserts or deletes, and formatting; you edit cells directly, approve each change, and send them to Google Sheets with conflict checks.",
-  "version": "0.1.0",
+  "tagline": "The agent proposes edits, rows, formats and comments on a Google Sheet or .xlsx; you approve what goes in.",
+  "description": "Edit a Google Sheet or local .xlsx workbook with the agent: it proposes values, formulas, notes, formatting, row or column inserts and deletes, and cell-pinned comments; you edit cells directly, approve each change, and Send writes them with conflict checks and undo.",
+  "version": "1.0.0",
   "api": 28,
+  "screenshots": [
+    {
+      "path": "screenshots/proposed-changes.png",
+      "caption": "The agent's cell, formula and row changes show on the sheet and wait for you to approve them"
+    },
+    {
+      "path": "screenshots/comment-thread.png",
+      "caption": "Cell-pinned Google Sheets comments with the agent's reply waiting for approval"
+    },
+    {
+      "path": "screenshots/ask-the-agent.png",
+      "caption": "Select a range to format it or ask the agent about those cells"
+    }
+  ],
   "app": {
     "host": "mirador/host.ts",
     "view": "dist/view.js"
